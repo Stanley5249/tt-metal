@@ -212,9 +212,10 @@ def record_base(manifest: str, tag: str) -> str:
 
 
 def ttsim_package(tag: str) -> str:
-    """Name a build's conda package; conda spells -steps.N as +steps.N."""
-    version, _, steps = tag.partition("-steps.")
-    return f"ttsim-{version.removeprefix('v')}+steps.{steps}-0.conda"
+    """Name a build's conda package; conda spells -conda.N as +conda.N, and the older -steps.N as +steps.N."""
+    match = re.fullmatch(r"(.*)-(conda|steps)\.(.*)", tag)
+    version, suffix, number = match.groups() if match else (tag, "conda", "")
+    return f"ttsim-{version.removeprefix('v')}+{suffix}.{number}-0.conda"
 
 
 def ttsim_url(tag: str) -> str:
@@ -222,9 +223,17 @@ def ttsim_url(tag: str) -> str:
     return f"https://github.com/{TTSIM_FORK}/releases/download/{tag}/{quote(ttsim_package(tag), safe='')}"
 
 
-def steps_pattern(version: str) -> re.Pattern[str]:
-    """Match the fork's patched builds of one upstream ttsim version."""
-    return re.compile(rf"{re.escape(version)}-steps\.([1-9][0-9]*)")
+def build_pattern(version: str) -> re.Pattern[str]:
+    """Match the fork's patched builds of one upstream ttsim version.
+
+    Builds are tagged -conda.N; builds before that suffix are tagged -steps.N.
+    """
+    return re.compile(rf"{re.escape(version)}-(conda|steps)\.([1-9][0-9]*)")
+
+
+def build_order(match: re.Match[str]) -> tuple[bool, int]:
+    """Order builds of one version: any -conda.N is newer than every -steps.N."""
+    return match[1] == "conda", int(match[2])
 
 
 def pinned_ttsim(manifest: str) -> tuple[str, str]:
@@ -242,8 +251,8 @@ def pinned_ttsim(manifest: str) -> tuple[str, str]:
 def check_ttsim(manifest: str, version: str) -> None:
     """Require the pin to be a patched build of upstream's ttsim version."""
     tag, sha256 = pinned_ttsim(manifest)
-    if not steps_pattern(version).fullmatch(tag):
-        raise ForkError(f"{MANIFEST} pins ttsim {tag}, not a {version}-steps.N build")
+    if not build_pattern(version).fullmatch(tag):
+        raise ForkError(f"{MANIFEST} pins ttsim {tag}, not a {version}-conda.N build")
     if not SHA256.fullmatch(sha256):
         raise ForkError(f"{MANIFEST} pins ttsim with sha256 {sha256!r}, not 64 hex digits")
 
@@ -267,16 +276,16 @@ def choose_build(
     """Pick the patched ttsim build for upstream's ttsim version.
 
     None keeps the pinned build, which already builds version, even when a newer
-    steps.N exists. Otherwise take the highest published steps.N, whose conda
+    build exists. Otherwise take the highest published build, whose conda
     package must be non-empty with a digest, or wait for it within TTSIM_WAIT_HOURS.
     """
     if not VERSION.fullmatch(version):
         raise ForkError(f"tt_metal/ttsim-version holds {version!r}, not vX.Y.Z")
-    steps = steps_pattern(version)
-    if steps.fullmatch(pinned):
+    builds = build_pattern(version)
+    if builds.fullmatch(pinned):
         return None
     published = [
-        (int(m[1]), r) for r in fork if not r.draft and not r.prerelease and (m := steps.fullmatch(r.tag_name))
+        (build_order(m), r) for r in fork if not r.draft and not r.prerelease and (m := builds.fullmatch(r.tag_name))
     ]
     if published:
         _, release = max(published, key=lambda pair: pair[0])
@@ -293,15 +302,15 @@ def choose_build(
     highest = max(formal, key=version_key)
     dispatch = f"run {TTSIM_FORK}'s release workflow with tag {version}"
     if version != highest:
-        raise ForkError(f"{TTSIM_FORK} has no {version}-steps.N, and {version} is older than {highest}; {dispatch}")
+        raise ForkError(f"{TTSIM_FORK} has no {version}-conda.N, and {version} is older than {highest}; {dispatch}")
     published_at = formal[version].published_at
     if published_at is None or now - published_at > dt.timedelta(hours=TTSIM_WAIT_HOURS):
         raise ForkError(
-            f"{TTSIM_FORK} has no {version}-steps.N {TTSIM_WAIT_HOURS} hours after "
+            f"{TTSIM_FORK} has no {version}-conda.N {TTSIM_WAIT_HOURS} hours after "
             f"{TTSIM_UPSTREAM} published it; {dispatch}"
         )
     return Waiting(
-        f"{TTSIM_FORK} has not released {version}-steps.N yet; {TTSIM_UPSTREAM} published it at {published_at}"
+        f"{TTSIM_FORK} has not released {version}-conda.N yet; {TTSIM_UPSTREAM} published it at {published_at}"
     )
 
 
@@ -382,7 +391,7 @@ def sync(tag: str | None, fork: str) -> None:
     ttsim_version = git("show", f"{upstream}:tt_metal/ttsim-version").strip()
     pinned, _ = pinned_ttsim(MANIFEST.read_text())
     build = None
-    if not steps_pattern(ttsim_version).fullmatch(pinned):
+    if not build_pattern(ttsim_version).fullmatch(pinned):
         build = choose_build(
             ttsim_version, pinned, releases(TTSIM_FORK), releases(TTSIM_UPSTREAM), dt.datetime.now(dt.UTC)
         )
