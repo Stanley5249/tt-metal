@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["pydantic>=2"]
+# dependencies = ["pydantic>=2.14.4,<3"]
 # ///
 """Merge upstream and the fork branch into the checked-out channel.
 
