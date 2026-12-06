@@ -9,7 +9,7 @@ from conftest import release
 NOW = dt.datetime(2026, 11, 10, tzinfo=dt.UTC)
 DIGEST = "sha256:" + "a" * 64
 PIN = (
-    f'ttsim = {{ url = "{sync.ttsim_url("v1.15.1-steps.3")}", sha256 = "{"b" * 64}" }}'
+    f'ttsim = {{ url = "{sync.ttsim_url("v1.15.1-conda.3")}", sha256 = "{"b" * 64}" }}'
 )
 MANIFEST = (
     '[workspace]\nname = "tt-metal"\nversion = "0.83.0.dev20261121"\n\n'
@@ -66,9 +66,9 @@ def test_the_base_is_recorded_in_pixi_toml_in_pep_440_spelling() -> None:
 
 
 def test_a_pin_round_trips_through_pixi_toml() -> None:
-    build = sync.TtsimBuild("v1.16.0-steps.2", "c" * 64)
+    build = sync.TtsimBuild("v1.16.0-conda.2", "c" * 64)
     pinned = sync.pin_ttsim(MANIFEST, build)
-    assert sync.pinned_ttsim(pinned) == ("v1.16.0-steps.2", "c" * 64)
+    assert sync.pinned_ttsim(pinned) == ("v1.16.0-conda.2", "c" * 64)
     sync.check_ttsim(pinned, "v1.16.0")
     with pytest.raises(sync.ForkError, match=r"not a v1\.15\.1-conda\.N build"):
         sync.check_ttsim(pinned, "v1.15.1")
@@ -90,48 +90,38 @@ LATE = [release("v1.16.0", published_at=NOW - dt.timedelta(hours=49))]
     ("pinned", "fork", "upstream", "expected"),
     [
         # An unchanged version keeps its build, even when a newer one exists.
-        ("v1.16.0-steps.1", [ttsim_release("v1.16.0-steps.2")], UPSTREAM, None),
-        # The highest steps.N wins; drafts, prereleases, and other versions do
+        ("v1.16.0-conda.1", [ttsim_release("v1.16.0-conda.2")], UPSTREAM, None),
+        # The highest conda.N wins; drafts, prereleases, and other versions do
         # not count.
         (
-            "v1.15.1-steps.3",
+            "v1.15.1-conda.3",
             [
-                ttsim_release("v1.16.0-steps.2"),
-                ttsim_release("v1.16.0-steps.10", digest="sha256:" + "d" * 64),
-                ttsim_release("v1.16.0-steps.11", draft=True),
-                ttsim_release("v1.16.0-steps.12", prerelease=True),
-                ttsim_release("v1.17.0-steps.1"),
+                ttsim_release("v1.16.0-conda.2"),
+                ttsim_release("v1.16.0-conda.10", digest="sha256:" + "d" * 64),
+                ttsim_release("v1.16.0-conda.11", draft=True),
+                ttsim_release("v1.16.0-conda.12", prerelease=True),
+                ttsim_release("v1.17.0-conda.1"),
             ],
             UPSTREAM,
-            sync.TtsimBuild("v1.16.0-steps.10", "d" * 64),
-        ),
-        # Any conda.N is newer than every steps.N of the same version.
-        (
-            "v1.15.1-steps.3",
-            [
-                ttsim_release("v1.16.0-steps.10"),
-                ttsim_release("v1.16.0-conda.1", digest="sha256:" + "e" * 64),
-            ],
-            UPSTREAM,
-            sync.TtsimBuild("v1.16.0-conda.1", "e" * 64),
+            sync.TtsimBuild("v1.16.0-conda.10", "d" * 64),
         ),
         # No build yet within 48 hours of upstream's release.
-        ("v1.15.1-steps.3", [], UPSTREAM, sync.Waiting),
+        ("v1.15.1-conda.3", [], UPSTREAM, sync.Waiting),
         # Overdue, missing digest, empty package, or an old upstream version all stop.
-        ("v1.15.1-steps.3", [], LATE, "48 hours after"),
+        ("v1.15.1-conda.3", [], LATE, "48 hours after"),
         (
-            "v1.15.1-steps.3",
-            [ttsim_release("v1.16.0-steps.1", digest=None)],
+            "v1.15.1-conda.3",
+            [ttsim_release("v1.16.0-conda.1", digest=None)],
             UPSTREAM,
             "with a sha256 digest",
         ),
         (
-            "v1.15.1-steps.3",
-            [ttsim_release("v1.16.0-steps.1", size=0)],
+            "v1.15.1-conda.3",
+            [ttsim_release("v1.16.0-conda.1", size=0)],
             UPSTREAM,
             "with a sha256 digest",
         ),
-        ("v1.15.1-steps.3", [], [*UPSTREAM, release("v1.17.0")], "older than v1.17.0"),
+        ("v1.15.1-conda.3", [], [*UPSTREAM, release("v1.17.0")], "older than v1.17.0"),
     ],
 )
 def test_choose_build(

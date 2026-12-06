@@ -240,13 +240,9 @@ def record_base(manifest: str, tag: str) -> str:
 
 
 def ttsim_package(tag: str) -> str:
-    """Name a build's conda package.
-
-    Conda spells -conda.N as +conda.N, and the older -steps.N as +steps.N.
-    """
-    match = re.fullmatch(r"(.*)-(conda|steps)\.(.*)", tag)
-    version, suffix, number = match.groups() if match else (tag, "conda", "")
-    return f"ttsim-{version.removeprefix('v')}+{suffix}.{number}-0.conda"
+    """Name a build's conda package; conda spells -conda.N as +conda.N."""
+    version, _, number = tag.partition("-conda.")
+    return f"ttsim-{version.removeprefix('v')}+conda.{number}-0.conda"
 
 
 def ttsim_url(tag: str) -> str:
@@ -256,16 +252,8 @@ def ttsim_url(tag: str) -> str:
 
 
 def build_pattern(version: str) -> re.Pattern[str]:
-    """Match the fork's patched builds of one upstream ttsim version.
-
-    Builds are tagged -conda.N; builds before that suffix are tagged -steps.N.
-    """
-    return re.compile(rf"{re.escape(version)}-(conda|steps)\.([1-9][0-9]*)")
-
-
-def build_order(match: re.Match[str]) -> tuple[bool, int]:
-    """Order builds of one version: any -conda.N is newer than every -steps.N."""
-    return match[1] == "conda", int(match[2])
+    """Match the fork's patched builds of one upstream ttsim version."""
+    return re.compile(rf"{re.escape(version)}-conda\.([1-9][0-9]*)")
 
 
 def pinned_ttsim(manifest: str) -> tuple[str, str]:
@@ -322,7 +310,7 @@ def choose_build(
     if builds.fullmatch(pinned):
         return None
     published = [
-        (build_order(m), r)
+        (int(m[1]), r)
         for r in fork
         if not r.draft and not r.prerelease and (m := builds.fullmatch(r.tag_name))
     ]
