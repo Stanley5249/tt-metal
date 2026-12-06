@@ -59,7 +59,7 @@ mpc = "*"
 zstd = "*"
 # fork/scripts/sync.py moves this pin to the Stanley5249/ttsim build of
 # tt_metal/ttsim-version.
-ttsim = { url = "https://github.com/Stanley5249/ttsim/releases/download/v1.16.0-conda.1/ttsim-1.16.0%2Bconda.1-0.conda", sha256 = "14ccf9bcf6c3926231ac208f269a8e1e31e1dc13653222bef703663066b21938" }
+ttsim = { url = "https://github.com/Stanley5249/ttsim/releases/download/v1.17.1-conda.1/ttsim-1.17.1%2Bconda.1-0.conda", sha256 = "b0cff7a8848b78aebf6150f8becad6afa9f1523bf8dd534e88130f72906976ec" }
 
 [feature.runtime.pypi-dependencies]
 # Tracy imports its viewer server during capture, including clean-wheel runs.
