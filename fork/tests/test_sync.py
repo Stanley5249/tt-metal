@@ -52,8 +52,13 @@ def test_a_pin_round_trips_through_pixi_toml() -> None:
     pinned = sync.pin_ttsim(MANIFEST, build)
     assert sync.pinned_ttsim(pinned) == ("v1.16.0-steps.2", "c" * 64)
     sync.check_ttsim(pinned, "v1.16.0")
-    with pytest.raises(sync.ForkError, match=r"not a v1\.15\.1-steps\.N build"):
+    with pytest.raises(sync.ForkError, match=r"not a v1\.15\.1-conda\.N build"):
         sync.check_ttsim(pinned, "v1.15.1")
+    build = sync.TtsimBuild("v1.17.1-conda.1", "e" * 64)
+    pinned = sync.pin_ttsim(MANIFEST, build)
+    assert "/v1.17.1-conda.1/ttsim-1.17.1%2Bconda.1-0.conda" in pinned
+    assert sync.pinned_ttsim(pinned) == ("v1.17.1-conda.1", "e" * 64)
+    sync.check_ttsim(pinned, "v1.17.1")
 
 
 UPSTREAM = [
@@ -80,6 +85,13 @@ LATE = [release("v1.16.0", published_at=NOW - dt.timedelta(hours=49))]
             ],
             UPSTREAM,
             sync.TtsimBuild("v1.16.0-steps.10", "d" * 64),
+        ),
+        # Any conda.N is newer than every steps.N of the same version.
+        (
+            "v1.15.1-steps.3",
+            [ttsim_release("v1.16.0-steps.10"), ttsim_release("v1.16.0-conda.1", digest="sha256:" + "e" * 64)],
+            UPSTREAM,
+            sync.TtsimBuild("v1.16.0-conda.1", "e" * 64),
         ),
         # No build yet within 48 hours of upstream's release.
         ("v1.15.1-steps.3", [], UPSTREAM, sync.Waiting),
