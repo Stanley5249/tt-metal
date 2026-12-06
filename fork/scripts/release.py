@@ -128,17 +128,24 @@ def next_tag(base: str, head: str, tags: dict[str, str], drafts: list[str]) -> s
         raise ForkError(f"{head} is already released as {', '.join(released)}")
     left = sorted(d for d in drafts if d.startswith(f"{base}-conda."))
     if left:
-        raise ForkError(f"draft {left[0]} is left over; delete it with gh release delete {left[0]} -R {FORK_REPO}")
+        raise ForkError(
+            f"draft {left[0]} is left over; delete it with gh release delete {left[0]} "
+            f"-R {FORK_REPO}"
+        )
     numbers = [int(m[6]) for t in tags if (m := CONDA.fullmatch(t)) and m[1] == base]
     return f"{base}-conda.{max(numbers, default=0) + 1}"
 
 
 def compare(manifest: Manifest, assets: list[Asset]) -> None:
-    """Require GitHub's assets to be exactly the manifest's names, sizes, and digests."""
+    """Require GitHub's assets to match the manifest's names, sizes, and digests."""
     found = {a.name: (a.size, a.digest) for a in assets}
-    wanted = {name: (a.size, f"sha256:{a.sha256}") for name, a in manifest.assets.items()}
+    wanted = {
+        name: (a.size, f"sha256:{a.sha256}") for name, a in manifest.assets.items()
+    }
     if found != wanted:
-        raise ForkError(f"{manifest.tag} assets {found} differ from the prepared {wanted}")
+        raise ForkError(
+            f"{manifest.tag} assets {found} differ from the prepared {wanted}"
+        )
 
 
 def newest(tag: str, tags: list[str]) -> bool:
@@ -150,7 +157,9 @@ def newest(tag: str, tags: list[str]) -> bool:
             raise ForkError(f"{t} is not a fork release tag")
         return tuple(int(x or 0) for x in match.group(2, 3, 4, 5, 6))
 
-    return all(key(tag) > key(t) for t in tags if t != tag and channel(t) == channel(tag))
+    return all(
+        key(tag) > key(t) for t in tags if t != tag and channel(t) == channel(tag)
+    )
 
 
 def sha256(path: Path) -> str:
@@ -168,21 +177,30 @@ def manifest_of(folder: Path, tag: str, head: str) -> Manifest:
     for pattern in ASSET_GLOBS:
         found = sorted(folder.glob(pattern))
         if len(found) != 1 or found[0].stat().st_size == 0:
-            raise ForkError(f"expected one non-empty {pattern} in {folder}, found {[p.name for p in found]}")
-        assets[found[0].name] = AssetFile(size=found[0].stat().st_size, sha256=sha256(found[0]))
+            raise ForkError(
+                f"expected one non-empty {pattern} in {folder}, found "
+                f"{[p.name for p in found]}"
+            )
+        assets[found[0].name] = AssetFile(
+            size=found[0].stat().st_size, sha256=sha256(found[0])
+        )
     return Manifest(tag=tag, sha=head, assets=assets)
 
 
 def remote_tags() -> dict[str, str]:
     """Map the fork's release tags on GitHub to their commits."""
-    pages = gh("api", f"repos/{FORK_REPO}/git/matching-refs/tags/v", "--paginate", "--slurp")
+    pages = gh(
+        "api", f"repos/{FORK_REPO}/git/matching-refs/tags/v", "--paginate", "--slurp"
+    )
     tags = {}
     for ref in (ref for page in TAG_REFS.validate_json(pages) for ref in page):
         name = ref.ref.removeprefix("refs/tags/")
         if CONDA.fullmatch(name):
             sha = ref.object.sha
             if ref.object.type == "tag":
-                sha = gh("api", f"repos/{FORK_REPO}/git/tags/{sha}", "--jq", ".object.sha").strip()
+                sha = gh(
+                    "api", f"repos/{FORK_REPO}/git/tags/{sha}", "--jq", ".object.sha"
+                ).strip()
             tags[name] = sha
     return tags
 
@@ -197,7 +215,10 @@ def checked_base(head: str) -> str:
         raise ForkError(f"pixi.toml names {base}, which {head} does not contain")
     if differs(base, head, *UPSTREAM_PINS):
         raise ForkError(f"{' and '.join(UPSTREAM_PINS)} must match {base}")
-    check_ttsim(git("show", f"{head}:{MANIFEST}"), git("show", f"{head}:tt_metal/ttsim-version").strip())
+    check_ttsim(
+        git("show", f"{head}:{MANIFEST}"),
+        git("show", f"{head}:tt_metal/ttsim-version").strip(),
+    )
     return base
 
 
@@ -208,7 +229,10 @@ def build_wheel(folder: Path, version: str) -> None:
     work.mkdir()
     # setuptools writes into build/, which links to build_Release.
     config = work / "setup.cfg"
-    config.write_text(f"[build]\nbuild_base = {work / 'build'}\n[egg_info]\negg_base = {work}\n", newline="\n")
+    config.write_text(
+        f"[build]\nbuild_base = {work / 'build'}\n[egg_info]\negg_base = {work}\n",
+        newline="\n",
+    )
     # uv installs tt-metal's build requirements in isolation and builds for the
     # default environment's Python, which ttnn was compiled against.
     python = Path(activated("default")["CONDA_PREFIX"]) / "bin/python"
@@ -236,7 +260,7 @@ def missing_files(names: list[str]) -> list[str]:
 
 
 def smoke(folder: Path, wheel: Path) -> None:
-    """Check the wheel's files, then install it and run smoke.py on the Wormhole simulator.
+    """Check the wheel's files, then install it and run smoke.py on Wormhole ttsim.
 
     tt-scope owns profiler capture tests, so this checks only that the
     packages install and work. rattler-build has already installed the conda
@@ -251,9 +275,14 @@ def smoke(folder: Path, wheel: Path) -> None:
     env = activated("wheel", TTSIM_ARCH="wh")
     python = Path(env["CONDA_PREFIX"]) / "bin/python"
     # Reinstall, because a rerun of prepare keeps the same version.
-    run("uv", "pip", "install", "--python", python, "--reinstall-package", "ttnn", wheel)
+    run(
+        "uv", "pip", "install", "--python", python, "--reinstall-package", "ttnn", wheel
+    )
     # conda links lib/python3.1 to lib/python3.12, so one folder appears twice.
-    (home,) = {path.resolve() for path in python.parent.parent.glob("lib/python3.*/site-packages/ttnn/")}
+    (home,) = {
+        path.resolve()
+        for path in python.parent.parent.glob("lib/python3.*/site-packages/ttnn/")
+    }
     # Point tt-metal at the wheel, as a consumer does, and run outside the
     # checkout, whose models/ and ttnn/ folders would shadow the wheel's. A
     # process of its own, because it opens a device in another environment.
@@ -267,9 +296,22 @@ def write_notes(path: Path, tag: str, base: str, head: str) -> None:
     After a sync, earlier releases sit on the old base inside the range, so
     git-cliff skips their tags by name.
     """
-    released = [t for t in git("tag", "--merged", head, "--list", "v*-conda.*").split() if t != tag]
+    released = [
+        t
+        for t in git("tag", "--merged", head, "--list", "v*-conda.*").split()
+        if t != tag
+    ]
     try:
-        previous = git("describe", "--tags", "--abbrev=0", "--match", "v*-conda.*", "--exclude", tag, head)
+        previous = git(
+            "describe",
+            "--tags",
+            "--abbrev=0",
+            "--match",
+            "v*-conda.*",
+            "--exclude",
+            tag,
+            head,
+        )
     except subprocess.CalledProcessError:
         previous = ""  # The channel's first fork release on any base.
     env = os.environ | {
@@ -278,14 +320,27 @@ def write_notes(path: Path, tag: str, base: str, head: str) -> None:
         "PREVIOUS_RELEASE": previous,
     }
     base_commit = git("rev-parse", f"{base}^{{commit}}")
-    run("git-cliff", "--config", CLIFF, "--offline", "--tag", tag, "--output", path, f"{base_commit}..{head}", env=env)
+    run(
+        "git-cliff",
+        "--config",
+        CLIFF,
+        "--offline",
+        "--tag",
+        tag,
+        "--output",
+        path,
+        f"{base_commit}..{head}",
+        env=env,
+    )
     # An upstream-only merge may leave no conventional commits, so git-cliff
     # can write nothing even with render_always.
     if not path.read_text().strip():
+        upstream_url = f"https://github.com/tenstorrent/tt-metal/releases/tag/{base}"
+        readme_url = f"https://github.com/{FORK_REPO}/blob/{tag}/fork/README.md"
         lines = [
             (
-                f"Built from tt-metal [{base}](https://github.com/tenstorrent/tt-metal/releases/tag/{base}). "
-                f"[fork/README.md](https://github.com/{FORK_REPO}/blob/{tag}/fork/README.md) lists the patches."
+                f"Built from tt-metal [{base}]({upstream_url}). "
+                f"[fork/README.md]({readme_url}) lists the patches."
             ),
         ]
         if previous:
@@ -304,14 +359,21 @@ def prepare() -> None:
     base = checked_base(head)
     tags = remote_tags()
     # Without push access, as in CI's prepare job, GitHub lists no drafts.
-    tag = next_tag(base, head, tags, [r.tag_name for r in releases(FORK_REPO) if r.draft])
+    tag = next_tag(
+        base, head, tags, [r.tag_name for r in releases(FORK_REPO) if r.draft]
+    )
     # git-cliff and the notes range read the fork's tags locally.
-    missing = [f"refs/tags/{t}:refs/tags/{t}" for t in tags if not git("tag", "--list", t)]
+    missing = [
+        f"refs/tags/{t}:refs/tags/{t}" for t in tags if not git("tag", "--list", t)
+    ]
     if missing:
         git("fetch", "-q", "--no-tags", "origin", *missing)
     folder = DIST / tag
     if (folder / "notes.md").exists():
-        raise ForkError(f"{folder / 'notes.md'} exists; edit it, or delete {folder} to prepare again")
+        raise ForkError(
+            f"{folder / 'notes.md'} exists; edit it, or delete {folder} to prepare "
+            "again"
+        )
     shutil.rmtree(folder, ignore_errors=True)
     folder.mkdir(parents=True)
     version = wheel_version(tag)
@@ -321,12 +383,15 @@ def prepare() -> None:
     wheel = folder / next(name for name in manifest.assets if name.endswith(".whl"))
     smoke(folder, wheel)
     write_notes(folder / "notes.md", tag, base, head)
-    (folder / "fork-manifest.json").write_text(manifest.model_dump_json(indent=2) + "\n", newline="\n")
+    (folder / "fork-manifest.json").write_text(
+        manifest.model_dump_json(indent=2) + "\n", newline="\n"
+    )
     print(f"Prepared {tag} at {head} in {folder}:")
     for name, asset in manifest.assets.items():
         print(f"  {asset.sha256}  {name}")
     print(
-        f"Review and edit {folder / 'notes.md'}, push HEAD, then run pixi run --script fork/scripts/release.py publish"
+        f"Review and edit {folder / 'notes.md'}, push HEAD, then run pixi run --script "
+        "fork/scripts/release.py publish"
     )
 
 
@@ -338,7 +403,10 @@ def prepared(head: str) -> tuple[Path, Manifest]:
         if (manifest := Manifest.model_validate_json(path.read_text())).sha == head
     ]
     if len(found) != 1:
-        raise ForkError(f"expected one dist/<tag>/ prepared for {head}, found {[str(f) for f, _ in found]}")
+        raise ForkError(
+            f"expected one dist/<tag>/ prepared for {head}, found "
+            f"{[str(f) for f, _ in found]}"
+        )
     folder, manifest = found[0]
     if manifest_of(folder, manifest.tag, head) != manifest:
         raise ForkError(f"the assets in {folder} differ from its fork-manifest.json")
@@ -359,15 +427,23 @@ def publish() -> None:
     if not notes.is_file() or not notes.read_text().strip():
         raise ForkError(f"{notes} is missing or empty")
     # The tag goes on a commit that the channel already holds.
-    status = gh("api", f"repos/{FORK_REPO}/compare/{channel(tag)}...{head}", "--jq", ".status").strip()
+    status = gh(
+        "api", f"repos/{FORK_REPO}/compare/{channel(tag)}...{head}", "--jq", ".status"
+    ).strip()
     if status not in {"identical", "behind"}:
         raise ForkError(f"origin/{channel(tag)} does not contain {head}; push it first")
     # A new tag can trigger inherited tag workflows.
     check_workflows(head)
     tags = remote_tags()
     drafts = [r.tag_name for r in releases(FORK_REPO) if r.draft]
-    if next_tag(recorded_base(git("show", f"{head}:{MANIFEST}")), head, tags, drafts) != tag:
-        raise ForkError(f"GitHub has a newer release than {tag} in {folder}; delete the folder and prepare again")
+    if (
+        next_tag(recorded_base(git("show", f"{head}:{MANIFEST}")), head, tags, drafts)
+        != tag
+    ):
+        raise ForkError(
+            f"GitHub has a newer release than {tag} in {folder}; delete the folder and "
+            "prepare again"
+        )
     prerelease = channel(tag) == "main"
     files = [str(folder / name) for name in manifest.assets]
     gh(
@@ -403,7 +479,9 @@ def publish() -> None:
         "-f",
         f"make_latest={str(latest).lower()}",
     )
-    print(f"Published {tag} at {head}: https://github.com/{FORK_REPO}/releases/tag/{tag}")
+    print(
+        f"Published {tag} at {head}: https://github.com/{FORK_REPO}/releases/tag/{tag}"
+    )
 
 
 def main() -> None:
@@ -420,7 +498,10 @@ def main() -> None:
         print(f"error: {error}", file=sys.stderr)
         sys.exit(1)
     except subprocess.CalledProcessError as error:
-        print(f"error: {' '.join(map(str, error.cmd))} exited with {error.returncode}", file=sys.stderr)
+        print(
+            f"error: {' '.join(map(str, error.cmd))} exited with {error.returncode}",
+            file=sys.stderr,
+        )
         sys.exit(1)
 
 

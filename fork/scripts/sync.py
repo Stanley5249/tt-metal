@@ -122,24 +122,36 @@ class Waiting:
 # tools come from PATH, where pixi global installs them.
 
 
-def run(*args: str | Path, env: dict[str, str] | None = None, cwd: Path | None = None, check: bool = True) -> int:
+def run(
+    *args: str | Path,
+    env: dict[str, str] | None = None,
+    cwd: Path | None = None,
+    check: bool = True,
+) -> int:
     """Run a command with its output on the terminal and return its exit status."""
-    return subprocess.run(args, env=env, cwd=cwd, check=check).returncode  # noqa: S603 -- see above
+    result = subprocess.run(args, env=env, cwd=cwd, check=check)  # noqa: S603
+    return result.returncode
 
 
 def output(*args: str | Path, env: dict[str, str] | None = None) -> str:
     """Run a command and return its output without the trailing newline."""
-    return subprocess.run(args, env=env, check=True, capture_output=True, text=True).stdout.strip()  # noqa: S603 -- see above
+    return subprocess.run(  # noqa: S603 -- see above
+        args, env=env, check=True, capture_output=True, text=True
+    ).stdout.strip()
 
 
 def activated(environment: str, **variables: str) -> dict[str, str]:
-    """Return the variables that pixi run would set for environment, with variables applied first.
+    """Return the variables that pixi run would set for environment.
+
+    The given variables apply first.
 
     Callers start the environment's binaries directly with these, instead of
     nesting pixi run, so they own the process they start.
     """
     base = os.environ | variables
-    hook = output("pixi", "shell-hook", "--locked", "-e", environment, "--json", env=base)
+    hook = output(
+        "pixi", "shell-hook", "--locked", "-e", environment, "--json", env=base
+    )
     return base | Activation.model_validate_json(hook).environment_variables
 
 
@@ -150,7 +162,9 @@ def git(*args: str) -> str:
 
 def is_ancestor(commit: str, descendant: str) -> bool:
     """Whether commit is in descendant's history."""
-    return run("git", "merge-base", "--is-ancestor", commit, descendant, check=False) == 0
+    return (
+        run("git", "merge-base", "--is-ancestor", commit, descendant, check=False) == 0
+    )
 
 
 def differs(old: str, new: str, *paths: str) -> bool:
@@ -163,7 +177,9 @@ def gh(*args: str) -> str:
     try:
         return output("gh", *args)
     except subprocess.CalledProcessError as error:
-        raise ForkError(f"gh {' '.join(args)} failed: {error.stderr.strip()}") from error
+        raise ForkError(
+            f"gh {' '.join(args)} failed: {error.stderr.strip()}"
+        ) from error
 
 
 def releases(repo: str) -> list[Release]:
@@ -189,9 +205,15 @@ def check_tag(channel: str, tag: str) -> None:
 
 def latest_tag(channel: str, upstream: list[Release]) -> str:
     """Pick the newest published upstream tag of the channel's line."""
-    tags = [r.tag_name for r in upstream if not r.draft and CHANNEL_TAGS[channel].fullmatch(r.tag_name)]
+    tags = [
+        r.tag_name
+        for r in upstream
+        if not r.draft and CHANNEL_TAGS[channel].fullmatch(r.tag_name)
+    ]
     if not tags:
-        raise ForkError(f"{UPSTREAM_REPO} has no published {channel} release in its latest 100")
+        raise ForkError(
+            f"{UPSTREAM_REPO} has no published {channel} release in its latest 100"
+        )
     return max(tags, key=version_key)
 
 
@@ -208,11 +230,20 @@ def recorded_base(manifest: str) -> str:
 def record_base(manifest: str, tag: str) -> str:
     """Return pixi.toml with tag as its recorded base, in PEP 440 spelling."""
     version = tag.removeprefix("v").replace("-dev", ".dev")
-    return re.sub(r'^version = ".*"$', f'version = "{version}"', manifest, count=1, flags=re.MULTILINE)
+    return re.sub(
+        r'^version = ".*"$',
+        f'version = "{version}"',
+        manifest,
+        count=1,
+        flags=re.MULTILINE,
+    )
 
 
 def ttsim_package(tag: str) -> str:
-    """Name a build's conda package; conda spells -conda.N as +conda.N, and the older -steps.N as +steps.N."""
+    """Name a build's conda package.
+
+    Conda spells -conda.N as +conda.N, and the older -steps.N as +steps.N.
+    """
     match = re.fullmatch(r"(.*)-(conda|steps)\.(.*)", tag)
     version, suffix, number = match.groups() if match else (tag, "conda", "")
     return f"ttsim-{version.removeprefix('v')}+{suffix}.{number}-0.conda"
@@ -220,7 +251,8 @@ def ttsim_package(tag: str) -> str:
 
 def ttsim_url(tag: str) -> str:
     """Return the download URL of a build's conda package."""
-    return f"https://github.com/{TTSIM_FORK}/releases/download/{tag}/{quote(ttsim_package(tag), safe='')}"
+    package = quote(ttsim_package(tag), safe="")
+    return f"https://github.com/{TTSIM_FORK}/releases/download/{tag}/{package}"
 
 
 def build_pattern(version: str) -> re.Pattern[str]:
@@ -240,7 +272,10 @@ def pinned_ttsim(manifest: str) -> tuple[str, str]:
     """Return the pinned ttsim build tag and sha256 in pixi.toml."""
     pin = tomllib.loads(manifest)["feature"]["runtime"]["dependencies"].get("ttsim")
     if not isinstance(pin, dict) or "url" not in pin or "sha256" not in pin:
-        raise ForkError(f"{MANIFEST} has no ttsim pin with a url and sha256 in feature.runtime.dependencies")
+        raise ForkError(
+            f"{MANIFEST} has no ttsim pin with a url and sha256 in "
+            "feature.runtime.dependencies"
+        )
     # The release tag is the URL's folder: .../releases/download/<tag>/<package>.
     tag = PurePosixPath(urlparse(pin["url"]).path).parent.name
     if pin["url"] != ttsim_url(tag):
@@ -254,7 +289,9 @@ def check_ttsim(manifest: str, version: str) -> None:
     if not build_pattern(version).fullmatch(tag):
         raise ForkError(f"{MANIFEST} pins ttsim {tag}, not a {version}-conda.N build")
     if not SHA256.fullmatch(sha256):
-        raise ForkError(f"{MANIFEST} pins ttsim with sha256 {sha256!r}, not 64 hex digits")
+        raise ForkError(
+            f"{MANIFEST} pins ttsim with sha256 {sha256!r}, not 64 hex digits"
+        )
 
 
 def pin_ttsim(manifest: str, build: TtsimBuild) -> str:
@@ -285,32 +322,53 @@ def choose_build(
     if builds.fullmatch(pinned):
         return None
     published = [
-        (build_order(m), r) for r in fork if not r.draft and not r.prerelease and (m := builds.fullmatch(r.tag_name))
+        (build_order(m), r)
+        for r in fork
+        if not r.draft and not r.prerelease and (m := builds.fullmatch(r.tag_name))
     ]
     if published:
         _, release = max(published, key=lambda pair: pair[0])
-        asset = next((a for a in release.assets if a.name == ttsim_package(release.tag_name)), None)
+        asset = next(
+            (a for a in release.assets if a.name == ttsim_package(release.tag_name)),
+            None,
+        )
         if asset is None or asset.size <= 0 or not DIGEST.fullmatch(asset.digest or ""):
             raise ForkError(
-                f"{TTSIM_FORK} {release.tag_name} has no non-empty {ttsim_package(release.tag_name)} "
+                f"{TTSIM_FORK} {release.tag_name} has no non-empty "
+                f"{ttsim_package(release.tag_name)} "
                 "with a sha256 digest; fix or replace that release"
             )
-        return TtsimBuild(release.tag_name, (asset.digest or "").removeprefix("sha256:"))
-    formal = {r.tag_name: r for r in upstream if not r.draft and not r.prerelease and VERSION.fullmatch(r.tag_name)}
+        return TtsimBuild(
+            release.tag_name, (asset.digest or "").removeprefix("sha256:")
+        )
+    formal = {
+        r.tag_name: r
+        for r in upstream
+        if not r.draft and not r.prerelease and VERSION.fullmatch(r.tag_name)
+    }
     if version not in formal:
-        raise ForkError(f"{version} is not a published {TTSIM_UPSTREAM} release, so {TTSIM_FORK} cannot build it")
+        raise ForkError(
+            f"{version} is not a published {TTSIM_UPSTREAM} release, so {TTSIM_FORK} "
+            "cannot build it"
+        )
     highest = max(formal, key=version_key)
     dispatch = f"run {TTSIM_FORK}'s release workflow with tag {version}"
     if version != highest:
-        raise ForkError(f"{TTSIM_FORK} has no {version}-conda.N, and {version} is older than {highest}; {dispatch}")
+        raise ForkError(
+            f"{TTSIM_FORK} has no {version}-conda.N, and {version} is older than "
+            f"{highest}; {dispatch}"
+        )
     published_at = formal[version].published_at
-    if published_at is None or now - published_at > dt.timedelta(hours=TTSIM_WAIT_HOURS):
+    if published_at is None or now - published_at > dt.timedelta(
+        hours=TTSIM_WAIT_HOURS
+    ):
         raise ForkError(
             f"{TTSIM_FORK} has no {version}-conda.N {TTSIM_WAIT_HOURS} hours after "
             f"{TTSIM_UPSTREAM} published it; {dispatch}"
         )
     return Waiting(
-        f"{TTSIM_FORK} has not released {version}-conda.N yet; {TTSIM_UPSTREAM} published it at {published_at}"
+        f"{TTSIM_FORK} has not released {version}-conda.N yet; {TTSIM_UPSTREAM} "
+        f"published it at {published_at}"
     )
 
 
@@ -328,14 +386,27 @@ def check_workflows(commit: str) -> None:
     """Stop when a push or a new tag could run an inherited workflow."""
     paths = [
         p
-        for p in git("ls-tree", "-r", "--name-only", commit, ".github/workflows").splitlines()
+        for p in git(
+            "ls-tree", "-r", "--name-only", commit, ".github/workflows"
+        ).splitlines()
         if p.endswith((".yml", ".yaml"))
     ]
-    listed = gh("workflow", "list", "-R", FORK_REPO, "--all", "-L", "1000", "--json", "path,state")
+    listed = gh(
+        "workflow",
+        "list",
+        "-R",
+        FORK_REPO,
+        "--all",
+        "-L",
+        "1000",
+        "--json",
+        "path,state",
+    )
     exposed = exposed_workflows(paths, WORKFLOWS.validate_json(listed))
     if exposed:
         raise ForkError(
-            "inherited workflows are not disabled on GitHub; fork/README.md says how to disable them "
+            "inherited workflows are not disabled on GitHub; fork/README.md says how "
+            "to disable them "
             "before you push:\n  " + "\n  ".join(exposed)
         )
 
@@ -347,7 +418,13 @@ def require_clean() -> None:
     """
     if git("status", "--porcelain", "--ignore-submodules=all"):
         raise ForkError("commit or stash your changes first")
-    if git("submodule", "foreach", "--quiet", "--recursive", "git status --porcelain --ignore-submodules=all"):
+    if git(
+        "submodule",
+        "foreach",
+        "--quiet",
+        "--recursive",
+        "git status --porcelain --ignore-submodules=all",
+    ):
         raise ForkError("commit or stash your submodule changes first")
 
 
@@ -358,7 +435,10 @@ def check_forward(base: str, upstream: str) -> None:
 
 
 def merge(rev: str, message: str) -> None:
-    """Merge rev, telling a conflict, which leaves the merge in progress, from an error."""
+    """Merge rev, telling a conflict from an error.
+
+    A conflict leaves the merge in progress.
+    """
     if run("git", "merge", "--no-stat", "-m", message, rev, check=False) == 0:
         return
     conflicts = git("diff", "--name-only", "--diff-filter=U")
@@ -393,7 +473,11 @@ def sync(tag: str | None, fork: str) -> None:
     build = None
     if not build_pattern(ttsim_version).fullmatch(pinned):
         build = choose_build(
-            ttsim_version, pinned, releases(TTSIM_FORK), releases(TTSIM_UPSTREAM), dt.datetime.now(dt.UTC)
+            ttsim_version,
+            pinned,
+            releases(TTSIM_FORK),
+            releases(TTSIM_UPSTREAM),
+            dt.datetime.now(dt.UTC),
         )
     if isinstance(build, Waiting):
         print(f"waiting: {build.reason}; run sync again later")
@@ -401,38 +485,69 @@ def sync(tag: str | None, fork: str) -> None:
     if not is_ancestor(upstream, "HEAD"):
         merge(upstream, f"Merge upstream {tag} into {channel}")
     if differs(upstream, "HEAD", *UPSTREAM_PINS):
-        raise ForkError(f"{' and '.join(UPSTREAM_PINS)} must match {tag}; revert the fork's edits to them")
+        raise ForkError(
+            f"{' and '.join(UPSTREAM_PINS)} must match {tag}; revert the fork's edits "
+            "to them"
+        )
     git("submodule", "sync", "--quiet", "--recursive")
     run("git", "submodule", "update", "--init", "--recursive")
     if build is not None:
         MANIFEST.write_text(pin_ttsim(MANIFEST.read_text(), build), newline="\n")
         # Resolving editable ttnn runs setup.py, which needs a version;
         # pixi.lock records none, so any version works.
-        run("pixi", "lock", env=os.environ | {"SETUPTOOLS_SCM_PRETEND_VERSION": "0.0.0"})
-        git("commit", "-q", "-m", f"build: use ttsim {build.tag}", "--", str(MANIFEST), "pixi.lock")
+        run(
+            "pixi", "lock", env=os.environ | {"SETUPTOOLS_SCM_PRETEND_VERSION": "0.0.0"}
+        )
+        git(
+            "commit",
+            "-q",
+            "-m",
+            f"build: use ttsim {build.tag}",
+            "--",
+            str(MANIFEST),
+            "pixi.lock",
+        )
     commit_file(record_base(MANIFEST.read_text(), tag), f"build: record upstream {tag}")
     check_ttsim(MANIFEST.read_text(), ttsim_version)
     if not is_ancestor(fork, "HEAD"):
         merge(fork, f"Merge fork into {channel}")
     check_workflows("HEAD")
-    print(f"{channel} now holds upstream {tag} and fork; review, run just ci, then push:")
-    print(f"  fork patches:   git diff {tag} HEAD -- . ':!tt_metal/sfpi-licenses' ':!fork' ':!pixi.*'")
+    print(
+        f"{channel} now holds upstream {tag} and fork; review, run just ci, then push:"
+    )
+    print(
+        f"  fork patches:   git diff {tag} HEAD -- . ':!tt_metal/sfpi-licenses' "
+        "':!fork' ':!pixi.*'"
+    )
     print(f"  upstream:       git diff {base} {tag}")
-    print(f"  resolutions:    git show --cc $(git log --merges -1 --format=%H --grep='^Merge upstream {tag}')")
+    print(
+        "  resolutions:    git show --cc $(git log --merges -1 --format=%H "
+        f"--grep='^Merge upstream {tag}')"
+    )
 
 
 def check_infra(fork: str) -> None:
-    """ForkError when HEAD's fork-owned paths differ from the fork commit it merged last."""
+    """Raise ForkError when fork-owned paths differ from the last merged fork commit."""
     try:
         base = git("merge-base", "HEAD", fork)
     except subprocess.CalledProcessError as error:
         raise ForkError(f"HEAD has not merged {fork}; run git merge {fork}") from error
     owned = git("ls-tree", "-r", "--name-only", base).splitlines()
     # New files under fork-owned paths count too, not only the files fork has.
-    changed = git("diff", "--name-status", base, "HEAD", "--", *owned, "fork", f"{FORK_WORKFLOWS}*")
+    changed = git(
+        "diff",
+        "--name-status",
+        base,
+        "HEAD",
+        "--",
+        *owned,
+        "fork",
+        f"{FORK_WORKFLOWS}*",
+    )
     if changed:
         raise ForkError(
-            f"fork-owned paths differ from {fork} at {base[:11]}; commit the change on the fork branch "
+            f"fork-owned paths differ from {fork} at {base[:11]}; commit the change on "
+            "the fork branch "
             f"and merge it instead:\n{changed}"
         )
 
@@ -449,7 +564,9 @@ def link_ttsim(environment: str) -> None:
         target = Path.cwd() / "tt_metal/soc_descriptors" / name
         library = Path(prefix) / "lib/ttsim" / arch
         if not library.is_dir():
-            raise ForkError(f"{library} is missing; the ttsim package changed its layout")
+            raise ForkError(
+                f"{library} is missing; the ttsim package changed its layout"
+            )
         link = library / "soc_descriptor.yaml"
         if link.is_symlink() and link.readlink() == target:
             continue
@@ -465,9 +582,15 @@ def main() -> None:
     commands = parser.add_subparsers(dest="command", required=True)
     merging = commands.add_parser("merge", help="merge upstream and the fork branch")
     merging.add_argument("--tag", help="exact upstream tag instead of the latest")
-    checking = commands.add_parser("check-infra", help="check fork-owned paths against the fork branch")
+    checking = commands.add_parser(
+        "check-infra", help="check fork-owned paths against the fork branch"
+    )
     for sub in (merging, checking):
-        sub.add_argument("--fork", default="fork", help="the fork branch ref, such as origin/fork in CI")
+        sub.add_argument(
+            "--fork",
+            default="fork",
+            help="the fork branch ref, such as origin/fork in CI",
+        )
     commands.add_parser("link-ttsim", help="link the SOC descriptors beside ttsim")
     args = parser.parse_args()
     try:
@@ -478,13 +601,20 @@ def main() -> None:
         else:
             link_ttsim("default")
     except ConflictError as conflict:
-        print(f"Resolve these conflicts, commit the merge, then rerun:\n{conflict}", file=sys.stderr)
+        print(
+            f"Resolve these conflicts, commit the merge, then rerun:\n{conflict}",
+            file=sys.stderr,
+        )
         sys.exit(CONFLICT)
     except ForkError as error:
         print(f"error: {error}", file=sys.stderr)
         sys.exit(1)
     except subprocess.CalledProcessError as error:
-        print(f"error: {' '.join(map(str, error.cmd))} failed: {(error.stderr or '').strip()}", file=sys.stderr)
+        print(
+            f"error: {' '.join(map(str, error.cmd))} failed: "
+            f"{(error.stderr or '').strip()}",
+            file=sys.stderr,
+        )
         sys.exit(1)
 
 
