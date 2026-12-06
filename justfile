@@ -1,11 +1,12 @@
 # Recipes of the Stanley5249/tt-metal fork. They live on the fork branch with
 # the other fork-owned files, and each channel merges that branch. A channel
-# has pixi.toml and the tt-metal source; the fork branch has neither, so the
-# recipes that need them only work on a channel. fork/README.md explains the
+# has pixi.toml and the tt-metal source; the fork branch has neither, so
+# link-ttsim and build only work on a channel. fork/README.md explains the
 # branches.
 #
 # The formatters and linters touch only fork-owned files and pixi.toml, never
-# upstream's: .oxfmtrc.json lists them for oxfmt, and ruff and pyrefly read fork/.
+# upstream's: .oxfmtrc.json lists them for oxfmt, and ruff and pyrefly run in
+# fork/, whose pyproject.toml holds their settings and the dev tools.
 
 set minimum-version := "1.58.0"
 
@@ -13,21 +14,15 @@ set minimum-version := "1.58.0"
 set dotenv-load
 set unstable
 set default-list
-
-# quote(args) quotes each argument, instead of joining them into one.
-set lists
 set lazy
 set ignore-comments
 
 [unix]
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
-channel := path_exists(justfile_directory() / "pixi.toml")
-
-# Install the pixi environment and link the SOC descriptors beside ttsim
+# Link the SOC descriptors beside ttsim, after pixi installs the environment
 [group("setup")]
-install:
-    pixi install --locked
+link-ttsim:
     pixi run --script fork/scripts/sync.py link-ttsim
 
 # The defaults suit a 30 GB workstation; CI sets TT_BUILD_JOBS, CCACHE_MAXSIZE,
@@ -40,73 +35,63 @@ install:
 [env("CMAKE_BUILD_PARALLEL_LEVEL", env("TT_BUILD_JOBS", "10"))]
 [group("setup")]
 build:
-    pixi run --locked ./build_metal.sh --enable-ccache --without-distributed \
+    pixi run ./build_metal.sh --enable-ccache --without-distributed \
         --cpm-source-cache {{ quote(env("CPM_SOURCE_CACHE", home_directory() / ".cache/cpm")) }} \
         --toolchain-path fork/cmake/x86_64-linux-clang-20-conda-toolchain.cmake
 
 # Format Python, TOML, Markdown, YAML, JSON, and the justfile
 [group("verify")]
 [parallel]
-fmt: _fmt-ruff _fmt-oxfmt _fmt-just
+fmt: _oxfmt (_ruff "format") _just-fmt
 
 # Format, then apply automatic lint fixes
 [group("verify")]
-fix: fmt
-    ruff check --fix fork
-
-# pyrefly reads fork/pyrefly.toml, and runs inside a pixi exec environment that
-# has the scripts' dependencies, because it takes the interpreter from PATH.
+fix: fmt (_ruff "check" "--fix")
 
 # Typecheck the fork's Python
 [group("verify")]
 [working-directory("fork")]
 typecheck:
-    pixi exec -s pyrefly -s "pydantic>=2" -s pytest pyrefly check --summary=none
+    pixi run pyrefly check --progress-bar=no --output-format=min-text
 
 # Lint Python and the fork workflows
 [group("verify")]
 [parallel]
-lint: _lint-ruff _lint-actionlint _lint-zizmor
+lint: (_ruff "check" "--output-format=concise") (_actionlint ".github/workflows/fork-*.yaml") (_zizmor "--offline" ".github/workflows/fork-*.yaml")
 
-_lint-ruff:
-    ruff check -q fork
+# Run the script tests, and on a channel the C++ host tests
+[group("verify")]
+[working-directory("fork")]
+test:
+    pixi run pytest --quiet
 
-_lint-actionlint:
-    actionlint .github/workflows/fork-*.yaml
-
-_lint-zizmor:
-    zizmor -q --offline .github/workflows/fork-*.yaml
-
-# Verify formatting, types, and lint, and on a channel pixi.lock and the fork-owned paths
+# Check formatting, types, lint, and fork-owned paths without changing files
 [group("verify")]
 [parallel]
-check: _fmt-check typecheck lint _check-lock _check-infra
-
-[parallel]
-_fmt-check: (_fmt-ruff "--check") (_fmt-oxfmt "--check") (_fmt-just "--check")
-
-_fmt-ruff flag="":
-    ruff format -q {{ flag }} fork
-
-# Use the latest oxfmt release because formatting needs no project dependencies.
-_fmt-oxfmt flag="":
-    bunx oxfmt@latest {{ flag }}
-
-_fmt-just flag="":
-    just --fmt {{ flag }}
-
-_check-lock:
-    {{ if channel == "true" { "pixi lock --check" } else { "" } }}
-
-_check-infra:
-    {{ if channel == "true" { "pixi run --script fork/scripts/sync.py check-infra" } else { "" } }}
-
-# Run the script tests, and on a channel the C++ host tests; args go to pytest
-[group("verify")]
-test *args:
-    pixi exec -s pytest -s "pydantic>=2" pytest -q fork/tests {{ quote(args) }}
+check: (_oxfmt "--check") (_ruff "format" "--check") (_just-fmt "--check") typecheck lint _check-infra
 
 # Run every source-preserving gate
 [group("verify")]
 [parallel]
 ci: check test
+
+# On the fork branch, HEAD is the fork commit, so this passes.
+_check-infra:
+    pixi run --script fork/scripts/sync.py check-infra
+
+# Use the latest oxfmt release because formatting needs no project dependencies.
+_oxfmt *args:
+    bunx oxfmt@latest {{ args }}
+
+[working-directory("fork")]
+_ruff *args:
+    ruff --quiet {{ args }}
+
+_actionlint *args:
+    actionlint {{ args }}
+
+_zizmor *args:
+    zizmor --quiet {{ args }}
+
+_just-fmt *args:
+    just --fmt {{ args }}

@@ -38,13 +38,23 @@ jobs:
             bun
             actionlint
             zizmor
-      - name: fmt-check
+      - name: fmt-check oxfmt
         if: ${{ !cancelled() && steps.pixi.outcome == 'success' }}
-        run: just _fmt-check
+        run: bunx oxfmt@latest --check
+      - name: fmt-check ruff
+        if: ${{ !cancelled() && steps.pixi.outcome == 'success' }}
+        run: ruff format --check fork
+      - name: fmt-check just
+        if: ${{ !cancelled() && steps.pixi.outcome == 'success' }}
+        run: just --fmt --check
+      - name: lock-check
+        if: ${{ !cancelled() && steps.pixi.outcome == 'success' }}
+        working-directory: fork
+        run: pixi lock --check
       - name: typecheck
         if: ${{ !cancelled() && steps.pixi.outcome == 'success' }}
         working-directory: fork
-        run: pixi exec -s pyrefly -s "pydantic>=2" -s pytest pyrefly check --output-format=github --summary=none
+        run: pixi run pyrefly check --output-format=github
       - name: lint ruff
         if: ${{ !cancelled() && steps.pixi.outcome == 'success' }}
         run: ruff check --output-format=github fork
@@ -56,7 +66,8 @@ jobs:
         run: zizmor --format=github --offline .github/workflows
       - name: test
         if: ${{ !cancelled() && steps.pixi.outcome == 'success' }}
-        run: pixi exec -s pytest -s "pydantic>=2" pytest -q fork/tests
+        working-directory: fork
+        run: pixi run pytest
 
   channel:
     if: github.ref_name != 'fork'

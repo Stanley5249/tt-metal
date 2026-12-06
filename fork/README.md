@@ -33,9 +33,9 @@ Choose the integration method by the kind of change:
 | source fix, both     | commit on one channel, `git cherry-pick -x` onto the other                |
 | source fix, one only | commit on that channel, and note it in the patch table                    |
 
-Edit fork-owned files in a worktree of the `fork` branch, such as `git worktree add .agents/worktrees/fork fork`. It holds a few files and builds nothing, so it needs no pixi environment; run `just ci` there. A channel takes a fork change at its next sync, or by `git merge fork` when it needs the change sooner. Never merge a channel into `fork`, and never cherry-pick onto it.
+Edit fork-owned files in a worktree of the `fork` branch, such as `git worktree add .agents/worktrees/fork fork`. It holds a few files and builds nothing; run `just ci` there, which installs only the dev tools of `fork/pyproject.toml`. A channel takes a fork change at its next sync, or by `git merge fork` when it needs the change sooner. Never merge a channel into `fork`, and never cherry-pick onto it.
 
-One checkout serves both channels. Switching is `git switch --recurse-submodules main`, then `just install && just build`: the submodules differ, one `build_Release/` is reconfigured and relinked, and ccache serves most objects.
+One checkout serves both channels. Switching is `git switch --recurse-submodules main`, then `just build && just link-ttsim`: the submodules differ, one `build_Release/` is reconfigured and relinked, and ccache serves most objects.
 
 ## History
 
@@ -87,13 +87,13 @@ Sync runs locally on the checked-out channel; it builds nothing and pushes nothi
 ```sh
 git switch --recurse-submodules main && git pull --ff-only
 pixi run --script fork/scripts/sync.py -- merge [--tag v0.83.0-dev20261130]
-just install && just build && just ci
+just build && just link-ttsim && just ci
 git push origin main
 ```
 
 Stable takes upstream's newest published `vX.Y.Z` release, and main the newest `vX.Y.Z-devN`; `--tag` names one, which must be a forward upgrade from the base that `pixi.toml` records. sync.py refuses uncommitted changes, but accepts a submodule at an older recorded commit, which the merge aligns. It merges the tag, checks that `tt_metal/sfpi-version` and `tt_metal/ttsim-version` match upstream, updates the submodules, records the new base in `pixi.toml`, and merges `fork`. A merge conflict exits with status 2: resolve it, commit the merge, and run sync.py again.
 
-A changed ttsim version needs the fork's patched build of it. sync.py decides before merging: it takes the highest published `steps.N` build of Stanley5249/ttsim whose conda package is non-empty with a SHA-256 digest, pins it in `pixi.toml`, and runs `pixi lock`. For 48 hours after upstream publishes the version it waits for the build and merges nothing; later it fails and names the release workflow to run. An unchanged version keeps its build, even when a newer `steps.N` exists.
+A changed ttsim version needs the fork's patched build of it. sync.py decides before merging: it takes the highest published `conda.N` build of Stanley5249/ttsim whose conda package is non-empty with a SHA-256 digest, pins it in `pixi.toml`, and runs `pixi lock`. For 48 hours after upstream publishes the version it waits for the build and merges nothing; later it fails and names the release workflow to run. An unchanged version keeps its build, even when a newer build exists.
 
 Upstream's workflows stay in the tree for merge compatibility but must never run here. Before a push or a new tag, sync.py and release.py stop while an inherited workflow is active or unregistered on GitHub. Disable an active one with `gh workflow disable <path> -R Stanley5249/tt-metal`. GitHub registers a workflow only once a run evaluates it, so for a new path push a separate branch with a no-op stub at that path that runs on pushes to that branch only, disable the registered workflow, delete the branch, then retry.
 
@@ -121,17 +121,18 @@ Each release also carries `tt-metal-<version>-0.conda`, a `noarch` conda metapac
 
 `.github/workflows/fork-checks.yaml` checks pushes to the channels and `fork`; `fork-release.yaml` runs `release.py prepare` in a read-only job and `publish` in a write job, on a manual dispatch. The workflow files list each job's triggers, steps, and tools.
 
-Versions follow tt-scope's [versions in CI](https://github.com/Stanley5249/tt-scope/blob/main/docs/architecture.md#versions-in-ci): workflows install the latest pixi and follow action version tags, which `.github/zizmor.yml` allows. The command-line tools that recipes call come from `PATH`: install them with `pixi global install just ruff pyrefly uv bun gh git-cliff rattler-build actionlint zizmor`. Fork scripts carry a PEP 723 header and run with `pixi run --script`; uv is left only for building the wheel and installing it into the `wheel` environment, which pixi cannot do.
+Versions follow tt-scope's [versions in CI](https://github.com/Stanley5249/tt-scope/blob/main/docs/architecture.md#versions-in-ci): workflows install the latest pixi and follow action version tags, which `.github/zizmor.yml` allows. The command-line tools that recipes call come from `PATH`: install them with `pixi global install just ruff uv bun gh git-cliff rattler-build actionlint zizmor`. pyrefly, pytest, and the scripts' pydantic come from the `dev` group of `fork/pyproject.toml`, which `just typecheck` and `just test` run with `pixi run`. Fork scripts carry a PEP 723 header with the same pydantic bound and run with `pixi run --script`; uv is left only for building the wheel and installing it into the `wheel` environment, which pixi cannot do.
 
 fork-release's prepare job restores ccache and the CPM cache, keyed per run and restored by channel, then stable, and saves them even when the build fails. A warm ccache cuts the build from most of an hour to minutes; the workflow sets `TT_BUILD_JOBS` for the runner's memory.
 
 ## Side effects
 
-A cold `just build` takes about half an hour locally; `du -sh` on these paths shows their sizes.
+A cold `just build` takes about half an hour locally; `du -sh` on these paths shows their sizes. After a `pixi.lock` change updates clang, delete the stale precompiled headers with `find build_Release -name cmake_pch.hxx.pch -delete` before building, or the build fails with a PCH version error.
 
 | Path                                    | Written by                            |
 | --------------------------------------- | ------------------------------------- |
-| `.pixi/envs/`                           | `just install`, `release.py prepare`  |
+| `.pixi/envs/`                           | `just build`, `release.py prepare`    |
+| `fork/.pixi/envs/`                      | `just typecheck`, `just test`         |
 | `build_Release/`, `build` linking to it | `just build`                          |
 | `runtime/`                              | `just build`                          |
 | `~/.cache/cpm/`                         | `just build`                          |
@@ -140,7 +141,7 @@ A cold `just build` takes about half an hour locally; `du -sh` on these paths sh
 | `dist/<tag>/`, `build_wheel/`           | `release.py prepare`                  |
 | `build_conda/`                          | `release.py prepare`                  |
 
-`just install` and `release.py prepare` also write one symlink per simulator in their environment, `.pixi/envs/<environment>/lib/ttsim/<arch>/soc_descriptor.yaml`, which points at this tree's descriptor, because UMD reads it beside the library and real hardware reads the same files. `TTSIM_ARCH=bh` selects Blackhole; the default is Wormhole. ttsim runs here on those two architectures only: the Stanley5249/ttsim package has no Quasar library.
+`just link-ttsim` and `release.py prepare` write one symlink per simulator in their environment, `.pixi/envs/<environment>/lib/ttsim/<arch>/soc_descriptor.yaml`, which points at this tree's descriptor, because UMD reads it beside the library and real hardware reads the same files. `TTSIM_ARCH=bh` selects Blackhole; the default is Wormhole. ttsim runs here on those two architectures only: the Stanley5249/ttsim package has no Quasar library.
 
 The `default` environment runs local builds and tests with editable ttnn, and `wheel` runs the packaged wheel without the editable package shadowing it. `release.py prepare` installs the wheel into `wheel` and writes `dist/<tag>/` from scratch, but stops when `notes.md` is already there, so reviewed notes survive.
 

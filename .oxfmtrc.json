@@ -8,6 +8,7 @@
     "!/.oxfmtrc.json",
     "!/pixi.toml",
     "!/fork/**",
+    "/fork/pixi.lock",
     "!/.github/zizmor.yml",
     "!/.github/workflows/fork-*.yaml"
   ]
