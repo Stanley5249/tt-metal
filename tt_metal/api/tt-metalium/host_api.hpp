@@ -1,57 +1,17 @@
-// SPDX-FileCopyrightText: © 2023 Tenstorrent USA, Inc.
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
 #pragma once
 
-#include <cstddef>
-#include <cstdint>
-#include <initializer_list>
-#include <memory>
-#include <optional>
-#include <string>
-#include <variant>
-#include <vector>
+// DEPRECATED-FORWARDING-HEADER: <tt-metalium/host_api.hpp> moved to <tt-metalium/workload/legacy/host_api.hpp>.
+// This forwarding header will be removed after 2027-03-05.
+#ifndef TT_METALIUM_SUPPRESS_DEPRECATED_HEADER_WARNINGS
+// NOLINTNEXTLINE(clang-diagnostic-#warnings,clang-diagnostic-#pragma-messages)
+#warning \
+    "<tt-metalium/host_api.hpp> is deprecated and will be removed after 2027-03-05; include <tt-metalium/workload/legacy/host_api.hpp> instead (define TT_METALIUM_SUPPRESS_DEPRECATED_HEADER_WARNINGS to silence this message)"
+#endif
 
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/circular_buffer.hpp>
-#include <tt-metalium/runtime_args_data.hpp>
-#include <tt-metalium/program.hpp>
-#include <tt-metalium/device.hpp>
-#include <tt_stl/span.hpp>
-#include <tt-metalium/profiler_types.hpp>
-#include <tt-metalium/profiler_optional_metadata.hpp>
-#include <tt-metalium/kernel_types.hpp>
-#include <tt-metalium/circular_buffer_config.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/device_types.hpp>
-
-/** @file */
-
-/** \mainpage tt-metal Internal C++ Documentation
- *
- * Welcome. Please navigate using the Files menu. All APIs are documented
- * under the files listed in the Files menu.
- *
- * If you want to contribute to the documentation and are looking for a good
- * resource for generating Markdown tables, refer to
- * https://www.tablesgenerator.com/markdown_tables
- * */
-
-namespace tt::tt_metal {
-
-struct TraceDescriptor;
-
-class Program;
-class IDevice;
-class Trace;
-class Buffer;
-class GlobalSemaphore;
-class CoreRange;
-class CoreRangeSet;
-class MeshTensor;
-
-// ==================================================
 //                  HOST API: Device management
 // ==================================================
 
@@ -540,3 +500,8 @@ uint8_t PopCurrentCommandQueueIdForThread();
 uint8_t GetCurrentCommandQueueIdForThread();
 
 }  // namespace tt::tt_metal
+=======
+#include <tt-metalium/workload/legacy/host_api.hpp>  // IWYU pragma: export
+#include <tt-metalium/discovery/cluster.hpp>  // IWYU pragma: export
+#include <tt-metalium/observability/profiler/device_profiler.hpp>  // IWYU pragma: export
+#include <tt-metalium/utils/runtime_config.hpp>  // IWYU pragma: export
