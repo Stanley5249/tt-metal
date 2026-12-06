@@ -8,7 +8,7 @@
 name = "tt-metal"
 # The upstream tag this commit is based on; fork/scripts/sync.py moves it with
 # each merge.
-version = "0.83.0.dev20261121"
+version = "0.85.0.dev20261206"
 channels = ["conda-forge"]
 # The sysroot pin below needs glibc 2.34.
 platforms = [{ platform = "linux-64", glibc = "2.34" }]
