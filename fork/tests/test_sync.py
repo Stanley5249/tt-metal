@@ -159,6 +159,28 @@ def test_exposed_workflows_lists_active_and_unregistered_inherited_ones() -> Non
     ]
 
 
+@pytest.mark.parametrize("disabled", [True, False])
+def test_check_workflows_waits_for_actions(
+    monkeypatch: pytest.MonkeyPatch, *, disabled: bool
+) -> None:
+    """Exposed workflows only warn while GitHub refuses every run."""
+
+    def listing(*_: str) -> str:
+        return ".github/workflows/new.yaml"
+
+    def no_workflows(*_: str) -> str:
+        return "[]"
+
+    monkeypatch.setattr(sync, "git", listing)
+    monkeypatch.setattr(sync, "gh", no_workflows)
+    monkeypatch.setattr(sync, "actions_disabled", lambda: disabled)
+    if disabled:
+        sync.check_workflows("HEAD")
+    else:
+        with pytest.raises(sync.ForkError, match=r"new\.yaml"):
+            sync.check_workflows("HEAD")
+
+
 def git(cwd: Path, *args: str) -> str:
     return subprocess.run(
         ["git", "-c", "protocol.file.allow=always", *args],

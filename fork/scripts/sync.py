@@ -391,12 +391,46 @@ def check_workflows(commit: str) -> None:
         "path,state",
     )
     exposed = exposed_workflows(paths, WORKFLOWS.validate_json(listed))
-    if exposed:
-        raise ForkError(
-            "inherited workflows are not disabled on GitHub; fork/README.md says how "
-            "to disable them "
-            "before you push:\n  " + "\n  ".join(exposed)
+    if not exposed:
+        return
+    listing = "\n  ".join(exposed)
+    if actions_disabled():
+        # Nothing runs while GitHub refuses runs. Once Actions is back, this check
+        # stops again, before a push can register these workflows.
+        print(
+            f"warning: Actions is disabled for {FORK_REPO}, so these inherited "
+            f"workflows cannot run yet; disable them once it is enabled:\n  {listing}",
+            file=sys.stderr,
         )
+        return
+    raise ForkError(
+        "inherited workflows are not disabled on GitHub; fork/README.md says how to "
+        f"disable them before you push:\n  {listing}"
+    )
+
+
+def actions_disabled() -> bool:
+    """Whether GitHub refuses every workflow run in the fork.
+
+    The repository settings can report Actions as enabled while GitHub refuses
+    runs. A dispatch to a branch that does not exist starts nothing, and its error
+    tells the two states apart.
+    """
+    result = subprocess.run(  # noqa: S603 -- fixed gh arguments
+        [  # noqa: S607 -- gh comes from PATH
+            "gh",
+            "api",
+            "-X",
+            "POST",
+            f"repos/{FORK_REPO}/actions/workflows/fork-release.yaml/dispatches",
+            "-f",
+            "ref=refs/heads/fork-actions-probe-missing",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return "Actions has been disabled" in result.stdout + result.stderr
 
 
 def require_clean() -> None:
