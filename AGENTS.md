@@ -6,7 +6,7 @@ This is a fork. Branches, sync, release, and the patch list: fork/README.md. Com
 
 - `stable` and `main` are channels; `fork` is an orphan branch with only the fork-owned files that both channels merge. Because `fork` shares no files with a channel, edit it in its own worktree (`git worktree add .agents/worktrees/fork fork` if missing), commit there, then `git merge fork` on the channel. `just check` fails a channel whose fork-owned files differ from the fork commit it merged.
 - Never merge a channel into `fork`, never rewrite pushed history or release tags, and take source fixes to the other channel with `git cherry-pick -x`.
-- The `fork` branch has no `pixi.toml`, so recipes that also run there use `pixi run --script` and `pixi exec`, never the workspace.
+- The `fork` branch has no `pixi.toml`, so recipes that also run there use `pixi run --script` or the dev tools of the fork-owned `fork/pyproject.toml` workspace, never a channel's workspace.
 - Keep one launcher level: a recipe composes stages by dependencies and never calls `just`, and a script starts an environment's binary with `sync.activated()` instead of nesting `pixi run`.
 
 ## Safety and approvals

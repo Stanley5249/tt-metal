@@ -1,0 +1,62 @@
+# The fork's own Pixi workspace for checking fork/scripts and fork/tests. It is
+# fork-owned, so it is the same on the fork branch and both channels, unlike a
+# channel's pixi.toml, which builds tt-metal. The scripts still declare their
+# dependencies in PEP 723 headers and run with `pixi run --script`.
+[project]
+name = "tt-metal-fork"
+version = "0.1.0"
+description = "Sync and release tooling for the Stanley5249/tt-metal fork"
+requires-python = ">=3.12"
+dependencies = []
+
+[dependency-groups]
+# pydantic matches the scripts' PEP 723 headers; change both together.
+dev = ["pydantic>=2.14.4,<3", "pyrefly>=1.5.2,<2", "pytest>=9.2.0,<10"]
+
+[tool.pixi.workspace]
+channels = ["conda-forge"]
+platforms = ["linux-64"]
+
+[tool.pixi.environments]
+default = ["dev"]
+
+[tool.ruff]
+# The scripts declare requires-python in their PEP 723 headers.
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["ALL"]
+ignore = [
+  "COM812", # conflicts with the formatter
+  "CPY001", # no copyright header policy
+  "EM101", # inline exception messages are clearer than throwaway variables
+  "EM102", # formatted exception messages need no throwaway variables
+  "TRY003", # keep contextual diagnostics beside the check that fails
+]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.per-file-ignores]
+# Tests call private helpers and launch controlled commands to exercise behavior.
+"tests/**" = ["D", "INP001", "S101", "S603", "S607", "SLF001"]
+# The scripts run as files and intentionally write command output.
+"scripts/**" = ["INP001", "T201"]
+
+[tool.ruff.format]
+line-ending = "lf"
+
+[tool.pyrefly]
+project-includes = ["scripts", "tests"]
+# The scripts import their siblings, and the tests import conftest.
+search-path = ["scripts", "tests"]
+preset = "strict"
+# smoke.py runs in a channel's wheel environment, which this workspace lacks,
+# and ttnn ships its C++ module without stubs.
+replace-imports-with-any = ["ttnn", "ttnn.*", "torch", "torch.*", "models", "models.*"]
+
+[tool.pytest.ini_options]
+# This file, as the nearest config, keeps a channel's upstream pytest.ini and
+# conftest.py out of the fork's tests.
+addopts = ["-p", "no:cacheprovider"]
+testpaths = ["tests"]
