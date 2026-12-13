@@ -2,6 +2,8 @@
 
 This is a fork. Branches, sync, release, and the patch list: fork/README.md. Commands: `just --list`.
 
+Use the [`tenstorrent` skill](https://github.com/Stanley5249/tt-skills/blob/main/skills/tenstorrent/SKILL.md) for kernel diagnostics and hardware recovery. Review changes to fork documentation with `unslop` when available.
+
 ## Branches
 
 - `stable` and `main` are channels; `fork` is an orphan branch with only the fork-owned files that both channels merge. Because `fork` shares no files with a channel, edit it in its own worktree (`git worktree add .agents/worktrees/fork fork` if missing), commit there, then `git merge fork` on the channel. `just check` fails a channel whose fork-owned files differ from the fork commit it merged.
