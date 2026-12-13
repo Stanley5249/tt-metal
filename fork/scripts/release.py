@@ -262,7 +262,7 @@ def missing_files(names: list[str]) -> list[str]:
 def smoke(folder: Path, wheel: Path) -> None:
     """Check the wheel's files, then install it and run smoke.py on Wormhole ttsim.
 
-    tt-scope owns profiler capture tests, so this checks only that the
+    Downstream projects test captures. This check verifies that the
     packages install and work. rattler-build has already installed the conda
     package in a fresh environment and run the recipe's tests.
     """
