@@ -18,7 +18,7 @@ import sys
 import sysconfig
 from pathlib import Path
 
-# tt-scope imports these tt_transformers modules.
+# Check that the wheel includes the model modules used by downstream applications.
 MODELS = "models.tt_transformers"
 MODULES = ("tt.generator", "tt.generator_vllm", "tt.model_config")
 # model_config resolves model parameters beside its own tt/ folder.
@@ -60,9 +60,8 @@ def check_models() -> list[str]:
 
 def run_op() -> None:
     """Add a tile to itself on device 0 and compare it with torch."""
-    # Imported here, so the models check runs first. tt-scope imports
-    # tt_transformers through models.common, which needs every package the
-    # wheel ships beside ttnn.
+    # Import after the model checks. This import also exercises the packages
+    # the wheel ships alongside ttnn.
     import models.common.utility_functions  # noqa: F401, PLC0415 -- the import is the check
     import torch  # noqa: PLC0415 -- after the models check
     import ttnn  # noqa: PLC0415 -- after the models check
