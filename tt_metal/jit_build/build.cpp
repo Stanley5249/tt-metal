@@ -390,6 +390,9 @@ void JitBuildEnv::init(
             this->defines_ += "-DPROFILE_INLINE_ENABLED=1 ";
         }
     }
+    if (rtoptions.get_flight_recorder_enabled()) {
+        this->defines_ += "-DFLIGHT_RECORDER=" + std::to_string(rtoptions.get_flight_recorder_level()) + " ";
+    }
     if (rtoptions.get_profiler_noc_events_enabled()) {
         // force profiler on if noc events are being profiled
         if (!rtoptions.get_profiler_enabled()) {

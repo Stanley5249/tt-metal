@@ -150,9 +150,7 @@ __attribute__((always_inline)) inline void down(std::uintptr_t l1_offset, SemSco
         for (;;) {
             {
                 SYNC_WAIT("SYNC-SEM-WAIT", l1_offset);
-                do {
-                    invalidate_l1_cache();
-                } while (*sem_addr < value);
+                FLIGHT_RECORDER_WAIT(SEM, (invalidate_l1_cache(), *sem_addr < value));
             }
             if (!try_lock()) {
                 continue;
@@ -175,9 +173,7 @@ __attribute__((always_inline)) inline void down(std::uintptr_t l1_offset, SemSco
 #else
         {
             SYNC_WAIT("SYNC-SEM-WAIT", l1_offset);
-            do {
-                invalidate_l1_cache();
-            } while (*sem_addr < value);
+            FLIGHT_RECORDER_WAIT(SEM, (invalidate_l1_cache(), *sem_addr < value));
         }
         WAYPOINT("NSDD");
         noc_semaphore_inc(::get_noc_addr(l1_offset), static_cast<std::uint32_t>(0u - value));
@@ -186,9 +182,7 @@ __attribute__((always_inline)) inline void down(std::uintptr_t l1_offset, SemSco
     } else {
         {
             SYNC_WAIT("SYNC-SEM-WAIT", l1_offset);
-            do {
-                invalidate_l1_cache();
-            } while (*sem_addr < value);
+            FLIGHT_RECORDER_WAIT(SEM, (invalidate_l1_cache(), *sem_addr < value));
         }
         WAYPOINT("NSDD");
         SYNC_SIGNAL("SYNC-SEM-SET", l1_offset);

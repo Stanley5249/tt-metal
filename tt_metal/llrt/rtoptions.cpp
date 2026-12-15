@@ -136,9 +136,11 @@ enum class EnvVarID {
     // ========================================
     // PROFILING & PERFORMANCE
     // ========================================
-    TT_METAL_DEVICE_PROFILER,                      // Enable device profiling
-    TT_METAL_STREAMING_PROFILER,                   // Enable the streaming device profiler (excludes the DRAM one)
-    TT_METAL_STREAMING_PROFILER_TRACY,             // Enable Tracy output for the streaming profiler
+    TT_METAL_DEVICE_PROFILER,           // Enable device profiling
+    TT_METAL_STREAMING_PROFILER,        // Enable the streaming device profiler (excludes the DRAM one)
+    TT_METAL_FLIGHT_RECORDER,           // Directory for the flight recorder (excludes the profilers)
+    TT_METAL_FLIGHT_RECORDER_LEVEL,     // 1: op times and engine counters (default), 2: also what each RISC waited for
+    TT_METAL_STREAMING_PROFILER_TRACY,  // Enable Tracy output for the streaming profiler
     TT_METAL_STREAMING_PROFILER_SYNC_EVENTS,       // Enable sync events profiling
     TT_METAL_STREAMING_PROFILER_SYNC_CHECK,        // Measure the clock sync's chip-to-chip accuracy
     TT_METAL_STREAMING_PROFILER_INLINE_ENABLED,    // Enable zone markers inlining
@@ -419,6 +421,10 @@ RunTimeOptions::RunTimeOptions() : system_kernel_dir("/usr/share/tenstorrent/ker
         !(get_profiler_enabled() && get_streaming_profiler_enabled()),
         "TT_METAL_DEVICE_PROFILER and TT_METAL_STREAMING_PROFILER are mutually exclusive: set exactly one of "
         "them (DRAM profiler vs streaming profiler).");
+    TT_FATAL(
+        !(get_flight_recorder_enabled() &&
+          (get_profiler_enabled() || get_streaming_profiler_enabled() || get_profiler_noc_events_enabled())),
+        "TT_METAL_FLIGHT_RECORDER uses the L1 and DRAM regions of the device profilers: turn the other one off");
     TT_FATAL(
         !(get_feature_enabled(RunTimeDebugFeatureDprint) && get_streaming_profiler_enabled()),
         "Cannot enable both debug printing and the streaming profiler");
@@ -1092,6 +1098,30 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
                 this->streaming_profiler_enabled = true;
             }
 #endif
+            break;
+
+        // TT_METAL_FLIGHT_RECORDER
+        // Directory that receives <pid>.ring and <pid>.defs.jsonl; see
+        // tt-metalium/experimental/flight_recorder.hpp.
+        // Default: unset (off)
+        // Usage: export TT_METAL_FLIGHT_RECORDER=/dev/shm/my-run
+        case EnvVarID::TT_METAL_FLIGHT_RECORDER:
+#if !defined(TRACY_ENABLE)
+            TT_FATAL(false, "TT_METAL_FLIGHT_RECORDER requires a Tracy-enabled build of tt-metal.");
+#else
+            this->flight_recorder_enabled = *value != '\0';
+#endif
+            break;
+
+        // TT_METAL_FLIGHT_RECORDER_LEVEL
+        // 1 records op times, NoC words, and engine counters; 2 also times every blocking wait in the kernels.
+        // Default: 1
+        case EnvVarID::TT_METAL_FLIGHT_RECORDER_LEVEL:
+            this->flight_recorder_level = static_cast<uint32_t>(std::stoul(value));
+            TT_FATAL(
+                flight_recorder_level == 1 || flight_recorder_level == 2,
+                "TT_METAL_FLIGHT_RECORDER_LEVEL must be 1 or 2, not {}",
+                value);
             break;
 
         // TT_METAL_STREAMING_PROFILER_SYNC_EVENTS

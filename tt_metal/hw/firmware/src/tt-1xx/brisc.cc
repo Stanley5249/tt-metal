@@ -543,6 +543,7 @@ int main() {
             !(mailboxes->launch[mailboxes->launch_msg_rd_ptr].kernel_config.preload & DISPATCH_ENABLE_FLAG_PRELOAD)) {
             invalidate_l1_cache();
             __builtin_riscv_pause();  // waiting; see trisc.cc
+            FLIGHT_RECORDER_IDLE();
             // While the go signal for kernel execution is not sent, check if the worker was signalled
             // to reset its launch message read pointer.
             if (go_message_signal == RUN_MSG_RESET_READ_PTR_FROM_HOST) {
@@ -665,7 +666,7 @@ int main() {
                     auto stack_free = reinterpret_cast<uint32_t (*)()>(kernel_lma)();
                     record_stack_usage(stack_free);
                 } else {
-#if defined(PROFILE_KERNEL)
+#if defined(PROFILE_KERNEL) || defined(FLIGHT_RECORDER)
                     // This was not initialized in the kernel
                     // Currently FW does not issue a barrier except when using profiler
                     if (noc_mode == DM_DEDICATED_NOC) {
@@ -722,7 +723,7 @@ int main() {
                     }
                 }
 
-#if defined(PROFILE_KERNEL)
+#if defined(PROFILE_KERNEL) || defined(FLIGHT_RECORDER)
                 if (noc_mode == DM_DYNAMIC_NOC) {
                     // re-init for profiler to able to run barrier in dedicated noc mode
                     noc_local_state_init(noc_index);
