@@ -91,7 +91,7 @@ private:
     void update_period(uint64_t now, double rate);
 
     // Handles every replay that all cores have left, and the last one too when the chip is closing.
-    void finish_replays(bool closing);
+    void finish_replays(uint64_t now, bool closing);
     // Returns false when some of the replay's records are not in DRAM yet.
     bool finish_replay(uint32_t replay, bool closing);
     void learn_usual(uint64_t trace, double cycles);

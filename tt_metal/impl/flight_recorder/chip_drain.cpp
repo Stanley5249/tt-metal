@@ -169,7 +169,7 @@ void ChipDrain::run() {
         if (rate > 0) {
             poll_control();
             update_period(now, rate);
-            finish_replays(closing);
+            finish_replays(now, closing);
             read_tail(now, closing);
             if (!closing && became_quiet(now)) {
                 report_running();
@@ -319,11 +319,11 @@ uint32_t ChipDrain::oldest_mark() const {
     return newest >= TRACE_MARKS ? newest - TRACE_MARKS + 1 : 1;
 }
 
-void ChipDrain::finish_replays(bool closing) {
+void ChipDrain::finish_replays(uint64_t now, bool closing) {
     const uint32_t started = started_replays();
     if (started != newest_replay_) {
         newest_replay_ = started;
-        newest_since_ = now_ns();
+        newest_since_ = now;
     }
     next_replay_ = std::max(next_replay_, oldest_mark());
     while (next_replay_ < started + (closing && started != 0 ? 1 : 0) && finish_replay(next_replay_, closing)) {
