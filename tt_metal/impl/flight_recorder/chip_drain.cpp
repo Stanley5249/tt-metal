@@ -44,6 +44,7 @@ constexpr uint64_t TAIL_NS = 200'000'000;
 // What makes a replay worth reading after the fact, and the share of the budget that such replays may use.
 constexpr double SLOW = 1.5;
 constexpr double SLOW_SHARE = 0.25;
+constexpr double CYCLES_PER_NS = 1.0;  // about the clock of a busy chip
 
 bool valid(const OpRecord& record, uint64_t index) {
     std::array<uint32_t, sizeof(OpRecord) / sizeof(uint32_t)> words;
@@ -199,7 +200,7 @@ void ChipDrain::poll_control() {
         alignas(8) std::array<std::byte, STAGING_OFFSET> control;
         std::array<TraceMark, TRACE_MARKS> marks;
     } copy;
-    const uint64_t start = now_ns();
+    const uint64_t start = polled_at_ = now_ns();
     telemetry_.polls++;
     telemetry_.composed = 0;
     telemetry_.forced_pushes = 0;
@@ -371,7 +372,7 @@ bool ChipDrain::finish_replay(uint32_t replay, bool closing) {
     }
     const Usual& usual = usual_[trace];
     const uint64_t cycles = row.end - std::min(row.begin, row.end);
-    const bool slow = usual.seen >= ReplaySampler::ALWAYS_READ && static_cast<double>(cycles) > usual.cycles * SLOW;
+    const bool slow = usual.seen >= ReplaySampler::FIRST_REPLAYS && static_cast<double>(cycles) > usual.cycles * SLOW;
     const bool is_last = closing && replay == newest_replay_;
     ReadReason reason = decision;
     if (replay <= read_until_ || (is_last && reason == ReadReason::Skipped)) {
@@ -379,26 +380,52 @@ bool ChipDrain::finish_replay(uint32_t replay, bool closing) {
     } else if (reason == ReadReason::Skipped && slow && slow_allowance_ > 0) {
         reason = ReadReason::Slow;
     }
+    if (reason == ReadReason::First && allowance_ <= 0) {
+        reason = ReadReason::Skipped;
+    }
     if (reason != ReadReason::Skipped && !arrived && !closing) {
         return false;
     }
+    // Reading a replay that the device overwrites meanwhile would also cost the next ones their time.
+    const bool too_late = reason != ReadReason::Skipped && !closing && overtakes(ranges, cycles);
     if (reason == ReadReason::Slow) {
         slow_allowance_ -= static_cast<double>(row.records * sizeof(OpRecord));
     }
     bool whole = arrived;
     for (size_t i = 0; i < cores_.size(); i++) {
         const auto [begin, end] = ranges[i];
-        if (reason == ReadReason::Skipped) {
+        if (reason == ReadReason::Skipped || too_late) {
             skip(cores_[i], end);
         } else if (begin != end) {
             whole = read(cores_[i], {std::max(begin, cores_[i].next), end}) && whole;
             whole = whole && cores_[i].read_from <= begin;
         }
     }
-    row.read = static_cast<uint8_t>(whole || reason == ReadReason::Skipped ? reason : ReadReason::Lost);
+    row.read = static_cast<uint8_t>((whole && !too_late) || reason == ReadReason::Skipped ? reason : ReadReason::Lost);
     recorder_.replays.append(row);
     learn_usual(trace, static_cast<double>(cycles));
     return true;
+}
+
+// Whether the device would overwrite some of a replay's records before the link has carried all of them.
+bool ChipDrain::overtakes(const std::vector<Range>& ranges, uint64_t cycles) const {
+    if (copy_ns_ == 0 || cycles == 0) {
+        return false;
+    }
+    uint64_t records = 0;
+    double left = std::numeric_limits<double>::max();  // replays until the first record is gone
+    for (size_t i = 0; i < cores_.size(); i++) {
+        const uint64_t count = ranges[i].end - ranges[i].begin;
+        if (count != 0) {
+            records += count;
+            const uint64_t since = cores_[i].composed - ranges[i].begin;
+            const uint64_t room = ring_records_ - std::min<uint64_t>(ring_records_, since);
+            left = std::min(left, static_cast<double>(room) / count);
+        }
+    }
+    const double needed_ns =
+        static_cast<double>(records * sizeof(OpRecord)) * copy_ns_ / copy_bytes_ + (now_ns() - polled_at_);
+    return needed_ns > left * static_cast<double>(cycles) / CYCLES_PER_NS;
 }
 
 // Follows each trace's usual time in small steps, so one slow replay does not move it.
@@ -482,16 +509,26 @@ bool ChipDrain::read(Core& core, Range range) {
     }
     const uint64_t start = now_ns();
     copy_from_dram(core, range);
-    // `pushed` may become visible before the posted writes land; one more read settles that.
-    const auto count_valid = [&] {
-        size_t count = 0;
+    const auto all_valid = [&] {
         for (size_t i = 0; i < records_.size(); i++) {
-            count += valid(records_[i], range.begin + i) ? 1 : 0;
+            if (!valid(records_[i], range.begin + i)) {
+                return false;
+            }
         }
-        return count;
+        return true;
     };
-    if (count_valid() != records_.size()) {
-        copy_from_dram(core, range);
+    uint64_t overwritten = 0;
+    if (!all_valid()) {
+        // Either the device overwrote records during the read, or `pushed` became visible before the posted writes
+        // landed. One more read settles the second.
+        uint32_t composed = 0;
+        read_l1(core, &composed, sizeof(composed), control_address_ + offsetof(Control, composed));
+        core.composed += static_cast<int32_t>(composed - static_cast<uint32_t>(core.composed));
+        const uint64_t oldest_now = core.composed - std::min<uint64_t>(core.composed, ring_records_ - 1);
+        overwritten = std::min(std::max(oldest_now, range.begin), range.end) - range.begin;
+        if (overwritten == 0) {
+            copy_from_dram(core, range);
+        }
     }
     telemetry_.read_ns += now_ns() - start;
     allowance_ -= static_cast<double>(records_.size() * sizeof(OpRecord));
@@ -516,7 +553,9 @@ bool ChipDrain::read(Core& core, Range range) {
     std::reverse(rows_.begin(), rows_.end());
     recorder_.records.append(rows_);
     telemetry_.read += rows_.size();
-    telemetry_.invalid += records_.size() - rows_.size();
+    const uint64_t missing = records_.size() - rows_.size();
+    telemetry_.lost += std::min(missing, overwritten);
+    telemetry_.invalid += missing - std::min(missing, overwritten);
     return whole && rows_.size() == records_.size();
 }
 

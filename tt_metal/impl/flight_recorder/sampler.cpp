@@ -21,7 +21,7 @@ uint64_t ReplaySampler::submit(uint64_t trace) {
     const uint64_t replay = ++submitted_;
     const uint32_t count = counts_[trace]++;
     const uint32_t period = period_;
-    const bool first = count < ALWAYS_READ;
+    const bool first = count < FIRST_REPLAYS;
     const bool sampled = count % period == place(count / period, period);
     Slot& slot = decisions_[replay % HISTORY];
     slot.trace.store(trace, std::memory_order_relaxed);

@@ -18,12 +18,12 @@ namespace tt::tt_metal::flight_recorder {
 // Decides which trace replays the chips' drain threads read when they cannot read all of them.
 //
 // The decision falls when the host submits a replay, so every chip reads the same ones. Each trace is counted on its
-// own: its first replays are always read, and then one at a scattered place in every period. A rarely replayed trace
-// is therefore never hidden by a frequent one, and traces that follow each other once per step are read in the same
-// step.
+// own: its first replays are read when the budget allows, and then one at a scattered place in every period. A rarely
+// replayed trace is therefore never hidden by a frequent one, and traces that follow each other once per step are read
+// in the same step.
 class ReplaySampler {
 public:
-    static constexpr uint32_t ALWAYS_READ = 16;    // first replays of a trace, so a rare trace has enough samples
+    static constexpr uint32_t FIRST_REPLAYS = 16;  // first replays of a trace, so a rare trace has enough samples
     static constexpr uint32_t HISTORY = 1u << 14;  // decisions kept, far more replays than a chip remembers
 
     // Starts over with `chips` drain threads and a period of one.
