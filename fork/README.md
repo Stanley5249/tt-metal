@@ -28,6 +28,7 @@ For simulation, use the [simulator setup](maintenance.md#use-ttsim-with-a-wheel)
 ## Patches
 
 - **Simulation** builds tensors on the host, uses a nominal clock rate for ticks and waits for each core to flush its profiler data.
+- **Flight recorder** writes every op, host event and chip clock reading to a bounded ring while the workload runs.
 - **Profiling** reads the wall clock without tearing, skips zero-length NoC writes and lets callers discard device markers.
 - **Tracy** maps simulator events to host time and synchronizes hardware timestamps per chip and per read.
 - **Packaging** adds Pixi builds, `tt_transformers` models, SFPI, Tracy and their licenses.

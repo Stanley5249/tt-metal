@@ -89,6 +89,7 @@ Search the checked-out channel for a key to locate the patch.
 | wait for each ttsim core's profiler flush | `TT-SIM-PROFILER-SYNC` | `tt_metal/impl/profiler/tt_metal_profiler.cpp` |
 | place ttsim device zones on host time in Tracy | `TT-SIM-PROFILER-SYNC` | `tt_metal/impl/profiler/`, `llrt/llrt.cpp`, `impl/program/slow_dispatch.cpp`, `impl/host_api/tt_metal.cpp` |
 | place hardware device zones per chip and per read | `remote_clock_offset` | `tt_metal/impl/profiler/` |
+| record every op, step, host event and chip clock into files of bounded size | `FLIGHT_RECORDER` | `tt_metal/impl/flight_recorder/`, `hw/inc/internal/profiler/flight_recorder.hpp`, `hw/inc/hostdev/flight_recorder.h`, `ttnn/core/flight_recorder.cpp`, with hooks in `brisc.cc`, `kernel_profiler.hpp`, `jit_build/build.cpp`, `distributed/`, `impl/allocator/`, `profiler_initializer.cpp` and `ttnn/api/ttnn/device_operation.hpp` |
 | discard device markers without reading them | `DiscardMeshDeviceProfilerResults` | `tt_metal/impl/profiler/`, `ttnn/cpp/ttnn-nanobind/device.cpp`, `ttnn/ttnn/` |
 | ship tt_transformers' `models/` for vLLM on ttsim | `model_params` | `setup.py`, `models/ttt_compat/tt/model_config.py` |
 | bundle the SFPI compiler and licenses | `BUNDLE_SFPI` | `setup.py`, `tt_metal/sfpi-licenses/` |
@@ -122,6 +123,32 @@ AICLK can drop under load. A single fit at mesh open can drift by hundreds of mi
 Tracy interpolates between anchors and uses the opening slope outside them. A midpoint can be off by half the logged read latency, about 4 µs over PCIe and up to a few hundred µs over Ethernet. Interpolation cannot recover rate changes between anchors.
 
 Sampling launches no kernel and writes no profiler buffer. Mid-run reads and discards reject active Metal trace capture. The final read at mesh close still works. Accumulate mode skips the opening sync and keeps the previous placement.
+
+### Flight recorder
+
+The flight recorder replaces zone markers when you want to watch a whole workload instead of a few steps. Set `TT_METAL_FLIGHT_RECORDER` to an existing directory. Each process then writes a folder `<pid>/` there:
+
+| File | Content |
+| --- | --- |
+| `<stream>.<number>` | Rows of one kind, such as op records, trace replays or host events. The header of each file names its columns as a numpy dtype. |
+| `definitions.jsonl` | Names of ops, traces and events, and the settings of each opened chip. |
+| `settings` | The read budget and the sampling period. A reader may change them while the process runs. |
+
+A stream is a series of files that only grow. A reader may copy rows at any time, also after the process crashed, and deletes the files it has finished. Without a reader, the process deletes its oldest files to stay inside the buffer size. `stream.hpp` and `hostdev/flight_recorder.h` define the rows.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `TT_METAL_FLIGHT_RECORDER_LEVEL` | 1 | 1 records op times, engine counters and NoC words. 2 also times every blocking wait in data movement kernels. |
+| `TT_METAL_FLIGHT_RECORDER_MBPS` | 32 | Bytes per second that the host may read from each chip, in MB. 0 pauses reads. |
+| `TT_METAL_FLIGHT_RECORDER_REPLAY_PERIOD` | 1 | Read one of this many replays of each trace, chosen at random. |
+| `TT_METAL_FLIGHT_RECORDER_BUFFER_MB` | 64 | Most bytes that the files of a process hold. |
+| `TT_METAL_FLIGHT_RECORDER_POLL_US` | 100000 | Longest time between polls of a chip. It polls sooner when replays come fast. |
+
+Every core writes one record per op into a ring in DRAM, and a mark per trace replay into L1. BRISC firmware does this after it has reported that the core is done, so a record delays only the next launch on that core. The device never waits for the host. The host reads the marks of every replay and the records of whole replays inside its budget, and a row per replay says why its records were read or not. Both chips read the same replays.
+
+Level 2 makes data movement kernels larger. Binaries that no longer fit in the kernel config ring in L1 are sent again before each launch, which can cost more than the waits being measured. The `trace.launch` events show the bytes sent again for each op.
+
+The recorder uses the L1 and DRAM buffers of the marker profiler, so one process can run only one of them. It covers Tensix worker cores and leaves out Ethernet and dispatch cores.
 
 ## Syncing with upstream
 
