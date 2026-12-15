@@ -10,6 +10,7 @@
 
 namespace {
 
+using tt::tt_metal::flight_recorder::ReadReason;
 using tt::tt_metal::flight_recorder::ReplaySampler;
 
 int failures = 0;
@@ -27,7 +28,7 @@ std::vector<std::set<uint32_t>> sampled_rounds(uint32_t period, uint32_t steps, 
     std::vector<std::set<uint32_t>> rounds(traces);
     for (uint32_t step = 0; step < steps; step++) {
         for (uint32_t trace = 0; trace < traces; trace++) {
-            if (sampler.sampled(static_cast<uint32_t>(sampler.submit(trace)))) {
+            if (sampler.decision(static_cast<uint32_t>(sampler.submit(trace))).reason != ReadReason::Skipped) {
                 rounds[trace].insert(step);
             }
         }
@@ -41,15 +42,15 @@ void period_one_samples_everything() {
 
 void period_spaces_the_samples() {
     const auto rounds = sampled_rounds(8, 800, 1)[0];
-    // One per block of eight, and the first two replays in any case.
-    check("one sample per period", rounds.size() >= 100 && rounds.size() <= 102);
+    // One per block of eight, and the first sixteen replays in any case.
+    check("one sample per period", rounds.size() >= 98 + 16 && rounds.size() <= 100 + 16);
 }
 
 void first_replays_are_always_sampled() {
     const auto rounds = sampled_rounds(1024, 4, 3);
     bool passed = true;
     for (const auto& trace : rounds) {
-        passed = passed && trace.count(0) == 1 && trace.count(1) == 1;
+        passed = passed && trace.size() == 4;
     }
     check("a trace's first replays are sampled at any period", passed);
 }
@@ -67,9 +68,10 @@ void a_rare_trace_is_not_hidden() {
     for (uint32_t i = 0; i < 8 * 80; i++) {
         // Trace 1 always falls on the same place of the overall order.
         const bool is_rare = i % 8 == 3;
-        rare += sampler.sampled(static_cast<uint32_t>(sampler.submit(is_rare ? 1 : 0))) && is_rare ? 1 : 0;
+        const auto decision = sampler.decision(static_cast<uint32_t>(sampler.submit(is_rare ? 1 : 0)));
+        rare += decision.trace == 1 && decision.reason == ReadReason::Sampled ? 1 : 0;
     }
-    check("a trace replayed once per period is sampled once per period of its own", rare >= 10 && rare <= 12);
+    check("a trace replayed once per period is sampled once per period of its own", rare == 10);
 }
 
 void the_slowest_chip_sets_the_period() {

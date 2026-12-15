@@ -50,11 +50,6 @@ uint32_t get_profiler_dram_bank_size_per_risc_bytes(llrt::RunTimeOptions& rtopti
 
     if (!profiler_program_support_count.has_value()) {
         profiler_program_support_count = DEFAULT_PROFILER_PROGRAM_SUPPORT_COUNT;
-        if (rtoptions.get_flight_recorder_enabled()) {
-            // About 8 MB per DRAM bank: 16384 records per core, so that a remote chip's slower link can fetch a whole
-            // step before the cores overwrite it.
-            profiler_program_support_count = DEFAULT_PROFILER_PROGRAM_SUPPORT_COUNT * 5;
-        }
         if (debug_dump_enabled) {
             profiler_program_support_count = profiler_program_support_count.value() / 2;
             log_info(

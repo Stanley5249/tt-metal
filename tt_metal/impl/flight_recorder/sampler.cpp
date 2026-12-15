@@ -21,13 +21,22 @@ uint64_t ReplaySampler::submit(uint64_t trace) {
     const uint64_t replay = ++submitted_;
     const uint32_t count = counts_[trace]++;
     const uint32_t period = period_;
-    decisions_[replay % HISTORY].store(
-        count < ALWAYS_READ || count % period == place(count / period, period), std::memory_order_relaxed);
+    const bool first = count < ALWAYS_READ;
+    const bool sampled = count % period == place(count / period, period);
+    Slot& slot = decisions_[replay % HISTORY];
+    slot.trace.store(trace, std::memory_order_relaxed);
+    // A replay that the period chooses counts as sampled also among the first ones, so the samples stay random.
+    slot.reason.store(
+        sampled ? ReadReason::Sampled
+        : first ? ReadReason::First
+                : ReadReason::Skipped,
+        std::memory_order_relaxed);
     return replay;
 }
 
-bool ReplaySampler::sampled(uint32_t replay) const {
-    return decisions_[replay % HISTORY].load(std::memory_order_relaxed);
+ReplaySampler::Decision ReplaySampler::decision(uint32_t replay) const {
+    const Slot& slot = decisions_[replay % HISTORY];
+    return {slot.trace.load(std::memory_order_relaxed), slot.reason.load(std::memory_order_relaxed)};
 }
 
 void ReplaySampler::set_period(size_t chip, uint32_t period) {

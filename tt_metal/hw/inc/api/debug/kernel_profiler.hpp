@@ -1201,9 +1201,6 @@ __attribute__((noinline)) void trace_only_init() {
 
 // The flight recorder replaces the hooks above; see internal/profiler/flight_recorder.hpp.
 #define FLIGHT_RECORDER_IDLE()
-#define FLIGHT_RECORDER_WAIT(kind, waiting) \
-    do {                                    \
-    } while (waiting)
 #if defined(FLIGHT_RECORDER)
 #include "internal/profiler/flight_recorder.hpp"
 #endif

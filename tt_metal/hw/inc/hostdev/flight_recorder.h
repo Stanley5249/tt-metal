@@ -15,12 +15,11 @@
 
 namespace flight_recorder {
 
-constexpr uint32_t VERSION = 2;
 constexpr uint32_t ENABLED = 0xF117C0DE;
 constexpr uint32_t NUM_RISCS = 5;         // BRISC, NCRISC, TRISC0-2
 constexpr uint32_t STAGING_RECORDS = 64;  // L1 ring between the composer and DRAM; a power of two
 constexpr uint32_t PUSH_BATCH = 32;       // a busy core pushes when this many records wait in L1
-constexpr uint32_t TRACE_MARKS = 32;      // recent trace replays whose first record index stays readable
+constexpr uint32_t TRACE_MARKS = 32;      // recent trace replays that a core remembers
 
 enum Wait : uint32_t {
     BRISC_CB,   // BRISC waits on a circular buffer
@@ -42,7 +41,7 @@ struct OpRecord {
     uint16_t sequence;      // low bits of the record's index in the ring's lifetime
     uint16_t check;         // makes the XOR of all 32 half-words zero
     uint32_t program_id;    // host_assigned_id of the launch message
-    uint16_t trace_replay;  // low bits of the trace replays this core has seen
+    uint16_t trace_replay;  // low bits of the trace replays this core had seen
     uint16_t start_hi;      // the first kernel start, 48 bits
     uint32_t start_lo;
     uint16_t total;  // first kernel start to the last kernel end
@@ -84,15 +83,26 @@ struct Control {
     uint32_t trace_replays;
     uint32_t busy_cycles;  // what the recorder itself cost this core
     uint32_t forced_pushes;
-    uint32_t running;                  // program of the op that started last
-    uint32_t started;                  // ops started; one more than `composed` while an op runs
-    uint32_t trace_mark[TRACE_MARKS];  // `composed` when replay N (mod TRACE_MARKS) arrived
+    uint32_t running;      // program of the op that started last
+    uint32_t started;      // ops started; one more than `composed` while an op runs
+    uint32_t last_end_lo;  // when the last op ended
+    uint32_t last_end_hi;
 };
 static_assert(sizeof(Control) <= 64 * sizeof(uint32_t));
 
-// Follows Control, at profiler_msg_t::buffer.
+// What a core saw when trace replay N arrived, in slot N mod TRACE_MARKS.
+struct TraceMark {
+    uint32_t composed;
+    uint32_t begin_lo;  // now
+    uint32_t end_lo;    // when the op before it ended
+    uint16_t begin_hi;
+    uint16_t end_hi;
+};
+
+// Follows Control, at profiler_msg_t::buffer. The marks come first, so the host reads them together with Control.
 constexpr uint32_t STAGING_OFFSET = 64 * sizeof(uint32_t);
 struct Staging {
+    TraceMark marks[TRACE_MARKS];
     OpRecord records[STAGING_RECORDS];
     RiscSlot riscs[NUM_RISCS];
 };

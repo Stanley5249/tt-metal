@@ -4,11 +4,13 @@
 
 #include "ttnn/flight_recorder.hpp"
 
+#include <atomic>
 #include <set>
 
 #include <enchantum/enchantum.hpp>
 #include <fmt/format.h>
 #include <nlohmann/json.hpp>
+#include <tt-metalium/allocator.hpp>
 #include <tt-metalium/experimental/op_profiler_support.hpp>
 
 namespace ttnn::flight_recorder {
@@ -62,6 +64,26 @@ void define_op(
     }
     line["kernels"] = kernels;
     metal::define(line.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
+}
+
+void sample_memory(const distributed::MeshDevice& device) {
+    constexpr uint64_t INTERVAL_NS = 50'000'000;
+    static std::atomic<uint64_t> last = 0;
+    const uint64_t now = metal::now_ns();
+    uint64_t before = last.load(std::memory_order_relaxed);
+    if (now - before < INTERVAL_NS || !last.compare_exchange_strong(before, now, std::memory_order_relaxed)) {
+        return;
+    }
+    using tt::tt_metal::BufferType;
+    for (const BufferType type : {BufferType::DRAM, BufferType::L1, BufferType::L1_SMALL, BufferType::TRACE}) {
+        const auto state = device.allocator()->get_statistics(type);
+        metal::instant(
+            "memory.state",
+            {static_cast<uint64_t>(type),
+             state.total_allocated_bytes,
+             state.largest_free_block_bytes,
+             state.total_allocatable_size_bytes});
+    }
 }
 
 }  // namespace ttnn::flight_recorder

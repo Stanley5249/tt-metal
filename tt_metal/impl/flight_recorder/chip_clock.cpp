@@ -30,8 +30,13 @@ constexpr double LEARN_NS = 50'000'000;
 }  // namespace
 
 ChipClock::ChipClock(
-    RingWriter& ring, const Cluster& cluster, const tt_cxy_pair& target, uint64_t control_address, bool remote) :
-    ring_(ring), cluster_(cluster), target_(target), remote_(remote) {
+    Stream<ClockRow>& stream,
+    const Cluster& cluster,
+    const tt_cxy_pair& target,
+    uint64_t control_address,
+    uint32_t opening,
+    bool remote) :
+    stream_(stream), cluster_(cluster), target_(target), opening_(opening), remote_(remote) {
     calibrate(control_address);
 }
 
@@ -77,13 +82,12 @@ ChipClock::Anchor ChipClock::read() {
 void ChipClock::write(Anchor& anchor) {
     if (!anchor.written) {
         anchor.written = true;
-        ring_.write(bytes_of(ClockMessage{
-            .header = {.size = sizeof(ClockMessage), .type = MessageType::Clock, .time_ns = anchor.after},
-            .chip = static_cast<uint32_t>(target_.chip),
-            .source = 0,
+        stream_.append(ClockRow{
             .before_ns = anchor.before,
             .after_ns = anchor.after,
-            .cycles = anchor.cycles}));
+            .cycles = anchor.cycles,
+            .opening = opening_,
+            .chip = static_cast<uint32_t>(target_.chip)});
     }
 }
 

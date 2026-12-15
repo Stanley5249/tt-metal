@@ -252,8 +252,6 @@ class RunTimeOptions {
     // Streaming device profiler. Mutually exclusive with profiler_enabled (the legacy profiler):
     // the two device producers overlay the same L1 profiler region and the two hosts would both drive it.
     bool streaming_profiler_enabled = false;
-    bool flight_recorder_enabled = false;
-    uint32_t flight_recorder_level = 1;
     uint32_t profiler_perf_counter_mode = 0;
     std::string profiler_noc_events_report_path;
     bool profiler_disable_dump_to_files = false;
@@ -759,8 +757,6 @@ public:
     bool get_streaming_profiler_sync_check_enabled() const { return streaming_profiler_sync_check_enabled; }
     bool get_streaming_profiler_inline_enabled() const { return streaming_profiler_inline_enabled; }
     bool get_streaming_profiler_enabled() const { return streaming_profiler_enabled; }
-    bool get_flight_recorder_enabled() const { return flight_recorder_enabled; }
-    uint32_t get_flight_recorder_level() const { return flight_recorder_level; }
     uint32_t get_profiler_perf_counter_mode() const { return profiler_perf_counter_mode; }
     std::string get_profiler_noc_events_report_path() const { return profiler_noc_events_report_path; }
     bool get_profiler_disable_dump_to_files() const { return profiler_disable_dump_to_files; }

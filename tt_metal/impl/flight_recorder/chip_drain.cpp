@@ -30,12 +30,20 @@ namespace tt::tt_metal::flight_recorder {
 using experimental::flight_recorder::now_ns;
 using ::flight_recorder::Control;
 using ::flight_recorder::OpRecord;
+using ::flight_recorder::Staging;
+using ::flight_recorder::STAGING_OFFSET;
 using ::flight_recorder::TRACE_MARKS;
+using ::flight_recorder::TraceMark;
 
 namespace {
 
 constexpr uint64_t FINAL_READ_NS = 5'000'000'000;
 constexpr uint64_t QUIET_NS = 2'000'000'000;
+// A chip that got no replay for this long is doing something else, such as ops outside of a trace.
+constexpr uint64_t TAIL_NS = 200'000'000;
+// What makes a replay worth reading after the fact, and the share of the budget that such replays may use.
+constexpr double SLOW = 1.5;
+constexpr double SLOW_SHARE = 0.25;
 
 bool valid(const OpRecord& record, uint64_t index) {
     std::array<uint32_t, sizeof(OpRecord) / sizeof(uint32_t)> words;
@@ -50,23 +58,20 @@ bool valid(const OpRecord& record, uint64_t index) {
 
 }  // namespace
 
-ChipDrain::ChipDrain(Recorder& recorder, MetalEnvImpl& env, Device& device, size_t index) :
-    ring_(recorder.ring()),
-    sampler_(recorder.sampler()),
-    cluster_(env.get_cluster()),
-    chip_(device.id()),
-    index_(index) {
+ChipDrain::ChipDrain(Recorder& recorder, MetalEnvImpl& env, Device& device, size_t index, uint8_t opening) :
+    recorder_(recorder), cluster_(env.get_cluster()), chip_(device.id()), index_(index), opening_(opening) {
     const auto& hal = env.get_hal();
     control_address_ = hal.get_dev_addr(HalProgrammableCoreType::TENSIX, HalL1MemAddrType::PROFILER);
     enable_cores(
         device, hal.get_dev_addr(HalDramMemAddrType::PROFILER), hal.get_dev_size(HalDramMemAddrType::PROFILER));
     const bool remote = cluster_.get_cluster_desc()->is_chip_remote(chip_);
     clock_ = std::make_unique<ChipClock>(
-        ring_, cluster_, tt_cxy_pair(chip_, cores_.front().virtual_core), control_address_, remote);
+        recorder.clocks, cluster_, tt_cxy_pair(chip_, cores_.front().virtual_core), control_address_, opening, remote);
     const CoreCoord grid = device.logical_grid_size();
     recorder.define(fmt::format(
-        R"({{"kind":"chip","time_ns":{},"chip":{},"remote":{},"cores_x":{},"cores_y":{},"ring_records":{},"aiclk_mhz":{},"clock_offset":{},"clock_offset_error":{}}})",
+        R"({{"kind":"chip","time_ns":{},"opening":{},"chip":{},"remote":{},"cores_x":{},"cores_y":{},"ring_records":{},"aiclk_mhz":{},"clock_offset":{},"clock_offset_error":{}}})",
         now_ns(),
+        opening_,
         chip_,
         remote,
         grid.x,
@@ -139,37 +144,38 @@ void ChipDrain::read_l1(const Core& core, void* target, uint32_t size, uint64_t 
 
 void ChipDrain::run() {
     pthread_setname_np(pthread_self(), fmt::format("tt-flight-{}", chip_).c_str());
+    const Settings& settings = recorder_.settings();
     uint64_t next_poll = 0;
     uint64_t next_telemetry = 0;
     uint64_t last = now_ns();
-    double allowance = 0;
-    bool stopping = false;
-    while (!stopping) {
+    bool closing = false;
+    while (!closing) {
         {
             std::unique_lock lock(mutex_);
-            stopping = wake_.wait_for(lock, std::chrono::nanoseconds(clock_->interval_ns()), [this] { return stop_; });
+            closing = wake_.wait_for(lock, std::chrono::nanoseconds(clock_->interval_ns()), [this] { return stop_; });
         }
-        clock_->sample(stopping);
+        clock_->sample(closing);
         const uint64_t now = now_ns();
-        if (now < next_poll && !stopping) {
+        if (now < next_poll && !closing) {
             continue;
         }
-        next_poll = now + ring_.header().poll_us.load(std::memory_order_relaxed) * 1000;
-        const auto rate = static_cast<double>(ring_.header().device_bytes_per_second.load(std::memory_order_relaxed));
+        next_poll = now + settings.poll_us.load(std::memory_order_relaxed) * 1000;
+        const auto rate = static_cast<double>(settings.device_bytes_per_second.load(std::memory_order_relaxed));
         // Two seconds of saved allowance cover a whole step of the largest models at low rates.
-        allowance = std::min(allowance + rate * static_cast<double>(now - last) * 1e-9, rate * 2);
+        const double earned = rate * static_cast<double>(now - last) * 1e-9;
+        allowance_ = std::min(allowance_ + earned, rate * 2);
+        slow_allowance_ = std::min(slow_allowance_ + earned * SLOW_SHARE, rate * 2 * SLOW_SHARE);
         last = now;
         if (rate > 0) {
             poll_control();
             update_period(now, rate);
-            uint64_t bytes = stopping ? drain_rest(now) : drain(allowance);
-            if (!stopping && became_quiet(now)) {
-                bytes += drain_newest(std::max(allowance, 1e6));
+            finish_replays(closing);
+            read_tail(now, closing);
+            if (!closing && became_quiet(now)) {
                 report_running();
             }
-            allowance -= static_cast<double>(bytes);
         }
-        if (now >= next_telemetry || stopping) {
+        if (now >= next_telemetry || closing) {
             write_telemetry();
             next_telemetry = now + 1'000'000'000;
         }
@@ -177,22 +183,40 @@ void ChipDrain::run() {
 }
 
 void ChipDrain::poll_control() {
-    const uint64_t start = now_ns();
+    // Control and the marks are neighbors, so one read gets both.
     constexpr size_t from = offsetof(Control, composed);
+    constexpr size_t size = STAGING_OFFSET + offsetof(Staging, marks) + sizeof(Staging::marks) - from;
+    struct {
+        alignas(8) std::array<std::byte, STAGING_OFFSET> control;
+        std::array<TraceMark, TRACE_MARKS> marks;
+    } copy;
+    const uint64_t start = now_ns();
     telemetry_.polls++;
     telemetry_.composed = 0;
     telemetry_.forced_pushes = 0;
     for (Core& core : cores_) {
+        read_l1(core, copy.control.data() + from, size, control_address_ + from);
         Control control;
-        read_l1(core, reinterpret_cast<std::byte*>(&control) + from, sizeof(Control) - from, control_address_ + from);
-        core.composed += static_cast<uint32_t>(control.composed - static_cast<uint32_t>(core.composed));
-        core.pushed += static_cast<uint32_t>(control.pushed - static_cast<uint32_t>(core.pushed));
+        std::memcpy(&control, copy.control.data(), sizeof(control));
+        const auto extend = [](uint64_t known, uint32_t low) {
+            return known + static_cast<int32_t>(low - static_cast<uint32_t>(known));
+        };
+        core.composed = extend(core.composed, control.composed);
+        core.pushed = extend(core.pushed, control.pushed);
+        core.last_end = static_cast<uint64_t>(control.last_end_hi & 0xFFFF) << 32 | control.last_end_lo;
         telemetry_.busy_cycles += static_cast<uint32_t>(control.busy_cycles - core.busy_cycles);
         core.busy_cycles = control.busy_cycles;
         core.replays = control.trace_replays;
         core.running = control.running;
         core.in_op = control.started == control.composed + 1;
-        std::copy(std::begin(control.trace_mark), std::end(control.trace_mark), core.marks.begin());
+        for (size_t i = 0; i < copy.marks.size(); i++) {
+            const TraceMark& mark = copy.marks[i];
+            // A replay that arrives during the read may leave a mark ahead of `composed`.
+            core.marks[i] = {
+                .composed = extend(core.composed, mark.composed),
+                .begin = static_cast<uint64_t>(mark.begin_hi) << 32 | mark.begin_lo,
+                .end = static_cast<uint64_t>(mark.end_hi) << 32 | mark.end_lo};
+        }
         telemetry_.composed += core.composed;
         telemetry_.forced_pushes += control.forced_pushes;
     }
@@ -253,16 +277,6 @@ void ChipDrain::report_running() {
     }
 }
 
-// Drops what the device already overwrote, keeping a margin for records it writes during the read.
-void ChipDrain::drop_overwritten(Core& core, uint64_t margin) {
-    const uint64_t kept = ring_records_ - margin;
-    if (core.composed > core.next + kept) {
-        const uint64_t first = core.composed - kept;
-        telemetry_.lost += first - core.next;
-        core.next = first;
-    }
-}
-
 // Chooses how many replays of a trace pass between sampled ones, from what the chip records and what the budget
 // and the link carry.
 void ChipDrain::update_period(uint64_t now, double rate) {
@@ -281,57 +295,8 @@ void ChipDrain::update_period(uint64_t now, double rate) {
     if (needed > period_ || ratio < period_ * 0.4) {
         period_ = needed;
     }
-    sampler_.set_period(index_, std::max(period_, ring_.header().replay_period.load(std::memory_order_relaxed)));
-}
-
-uint64_t ChipDrain::drain(double allowance) {
-    uint64_t pending = 0;
-    uint64_t deepest = 0;
-    for (const Core& core : cores_) {
-        pending += (core.pushed - core.next) * sizeof(OpRecord);
-        deepest = std::max(deepest, core.composed - core.next);
-    }
-    if (pending == 0) {
-        return 0;
-    }
-    if (sampler_.period() <= 1 && static_cast<double>(pending) <= allowance) {
-        return drain_all();
-    }
-    const uint32_t replays = started_replays();
-    if (replays < 2 || replays == replays_at_last_drain_) {
-        // Without trace replays to sample by, keep the newest records of an eager workload.
-        return deepest < ring_records_ / 2 || allowance <= 0 ? 0 : drain_newest(allowance);
-    }
-    return drain_sampled(replays);
-}
-
-uint64_t ChipDrain::drain_all() {
-    uint64_t bytes = 0;
-    for (Core& core : cores_) {
-        // Cores stop at different ops here, so a later sampled read has to finish the replays they are in.
-        read_whole_until_ = std::max(read_whole_until_, core.replays);
-        bytes += read(core, {core.next, core.pushed}, 0);
-    }
-    return bytes;
-}
-
-// Reads the sampled replays that every core has finished, oldest first. A replay ends where the next one starts.
-uint64_t ChipDrain::drain_sampled(uint32_t replays, uint64_t deadline) {
-    std::vector<Range> ranges;
-    uint64_t bytes = 0;
-    for (uint32_t replay = std::max(last_replay_ + 1, oldest_mark()); replay < replays; replay++) {
-        if (replay <= read_whole_until_ || sampler_.sampled(replay)) {
-            if (now_ns() > deadline || !replay_ranges(replay, ranges)) {
-                break;
-            }
-            for (size_t i = 0; i < cores_.size(); i++) {
-                bytes += read(cores_[i], ranges[i], 3);
-            }
-        }
-        last_replay_ = replay;
-        replays_at_last_drain_ = replays;
-    }
-    return bytes;
+    recorder_.sampler().set_period(
+        index_, std::max(period_, recorder_.settings().replay_period.load(std::memory_order_relaxed)));
 }
 
 // The newest trace replay that has reached every core, or 0.
@@ -354,70 +319,112 @@ uint32_t ChipDrain::oldest_mark() const {
     return newest >= TRACE_MARKS ? newest - TRACE_MARKS + 1 : 1;
 }
 
-// The index of the first record a core wrote after `replay` arrived. Marks hold the low 32 bits of `composed`. A
-// replay that arrives while the host reads the control block may leave a mark ahead of it.
-uint64_t ChipDrain::mark(const Core& core, uint32_t replay) {
-    const uint32_t low = core.marks[replay % TRACE_MARKS];
-    return core.composed + static_cast<int32_t>(low - static_cast<uint32_t>(core.composed));
+void ChipDrain::finish_replays(bool closing) {
+    const uint32_t started = started_replays();
+    if (started != newest_replay_) {
+        newest_replay_ = started;
+        newest_since_ = now_ns();
+    }
+    next_replay_ = std::max(next_replay_, oldest_mark());
+    while (next_replay_ < started + (closing && started != 0 ? 1 : 0) && finish_replay(next_replay_, closing)) {
+        next_replay_++;
+    }
 }
 
-// Finds each core's records between two trace replays. Returns false when some are not in DRAM yet.
-bool ChipDrain::replay_ranges(uint32_t replay, std::vector<Range>& ranges) const {
-    ranges.clear();
+bool ChipDrain::finish_replay(uint32_t replay, bool closing) {
+    const auto [trace, decision] = recorder_.sampler().decision(replay);
+    ReplayRow row{.begin = std::numeric_limits<uint64_t>::max(), .trace = trace, .replay = replay, .opening = opening_};
+    row.chip = static_cast<uint8_t>(chip_);
+    std::vector<Range> ranges;
+    bool arrived = true;
     for (const Core& core : cores_) {
         Range range{core.pushed, core.pushed};
         if (core.composed != 0) {
-            range = {mark(core, replay), mark(core, replay + 1)};
+            // A replay ends where the next one starts.
+            const Mark& mark = core.marks[replay % TRACE_MARKS];
+            const Mark& next = core.marks[(replay + 1) % TRACE_MARKS];
+            const bool is_last = core.replays == replay;
+            range = {mark.composed, is_last ? core.composed : next.composed};
+            row.begin = std::min(row.begin, mark.begin);
+            if (range.end > range.begin) {
+                row.end = std::max(row.end, is_last ? core.last_end : next.end);
+            }
         }
-        if (range.end > core.pushed) {
-            return false;
-        }
+        row.records += static_cast<uint32_t>(range.end - range.begin);
+        arrived = arrived && range.end <= core.pushed;
         ranges.push_back(range);
     }
+    const Usual& usual = usual_[trace];
+    const uint64_t cycles = row.end - std::min(row.begin, row.end);
+    const bool slow = usual.seen >= ReplaySampler::ALWAYS_READ && static_cast<double>(cycles) > usual.cycles * SLOW;
+    const bool is_last = closing && replay == newest_replay_;
+    ReadReason reason = decision;
+    if (replay <= read_until_ || (is_last && reason == ReadReason::Skipped)) {
+        reason = ReadReason::Idle;
+    } else if (reason == ReadReason::Skipped && slow && slow_allowance_ > 0) {
+        reason = ReadReason::Slow;
+    }
+    if (reason != ReadReason::Skipped && !arrived && !closing) {
+        return false;
+    }
+    if (reason == ReadReason::Slow) {
+        slow_allowance_ -= static_cast<double>(row.records * sizeof(OpRecord));
+    }
+    bool whole = arrived;
+    for (size_t i = 0; i < cores_.size(); i++) {
+        const auto [begin, end] = ranges[i];
+        if (reason == ReadReason::Skipped) {
+            skip(cores_[i], end);
+        } else if (begin != end) {
+            whole = read(cores_[i], {std::max(begin, cores_[i].next), end}) && whole;
+            whole = whole && cores_[i].read_from <= begin;
+        }
+    }
+    row.read = static_cast<uint8_t>(whole || reason == ReadReason::Skipped ? reason : ReadReason::Lost);
+    recorder_.replays.append(row);
+    learn_usual(trace, static_cast<double>(cycles));
     return true;
 }
 
-// Reads the same number of records from every core, or fewer to start at a trace replay.
-uint64_t ChipDrain::drain_newest(double allowance) {
-    const uint64_t share =
-        std::min<uint64_t>(static_cast<uint64_t>(allowance) / sizeof(OpRecord) / cores_.size(), ring_records_ / 2);
-    const uint32_t replays = started_replays();
-    uint32_t start = oldest_mark();
-    while (start <= replays && std::any_of(cores_.begin(), cores_.end(), [&](const Core& core) {
-               return core.composed != 0 && mark(core, start) + share < core.pushed;
-           })) {
-        start++;
-    }
-    uint64_t bytes = 0;
-    for (Core& core : cores_) {
-        const bool replay_fits = start <= replays && core.composed != 0;
-        const uint64_t begin = replay_fits ? mark(core, start) : core.pushed - std::min(core.pushed, share);
-        bytes += read(core, {std::max(core.next, begin), core.pushed}, 0);
-    }
-    return bytes;
+// Follows each trace's usual time in small steps, so one slow replay does not move it.
+void ChipDrain::learn_usual(uint64_t trace, double cycles) {
+    Usual& usual = usual_[trace];
+    const double step = 0.1 * usual.cycles;
+    usual.cycles = usual.seen == 0 ? cycles : usual.cycles + std::clamp(cycles - usual.cycles, -step, step);
+    usual.seen++;
 }
 
-// Reads what is left while the chip closes. When that takes too long, whole replays come first and then the newest
-// records, because half of an op's cores say little about the op.
-uint64_t ChipDrain::drain_rest(uint64_t start) {
-    const uint64_t deadline = start + FINAL_READ_NS;
+void ChipDrain::skip(Core& core, uint64_t until) {
+    if (until > core.next) {
+        telemetry_.skipped += until - core.next;
+        core.next = core.read_from = until;
+    }
+}
+
+void ChipDrain::read_tail(uint64_t now, bool closing) {
     uint64_t pending = 0;
     for (const Core& core : cores_) {
         pending += (core.pushed - core.next) * sizeof(OpRecord);
     }
-    const double speed = copy_ns_ > 0 ? static_cast<double>(copy_bytes_) / copy_ns_ : 0.01;  // bytes per ns
-    if (static_cast<double>(pending) <= speed * FINAL_READ_NS) {
-        return drain_all();
+    const bool idle = newest_replay_ == 0 || now - newest_since_ > TAIL_NS;
+    double budget = allowance_;
+    if (closing) {
+        const double speed = copy_ns_ > 0 ? static_cast<double>(copy_bytes_) / copy_ns_ : 0.01;  // bytes per ns
+        budget = speed * FINAL_READ_NS;
+    } else if (next_replay_ < newest_replay_) {
+        return;  // an earlier replay still waits for its records
     }
-    uint64_t bytes = drain_sampled(started_replays(), deadline);
-    const uint64_t now = now_ns();
-    if (now < deadline) {
-        bytes += drain_newest(speed * (deadline - now));
+    if (pending == 0 || budget <= 0 || !(idle || closing)) {
+        return;
     }
-    for (const Core& core : cores_) {
-        telemetry_.skipped += core.pushed - core.next;
+    // When the budget is too small, keep the newest records of every core.
+    const uint64_t share = static_cast<double>(pending) <= budget
+                               ? std::numeric_limits<uint64_t>::max()
+                               : static_cast<uint64_t>(budget) / sizeof(OpRecord) / cores_.size();
+    for (Core& core : cores_) {
+        read_until_ = std::max(read_until_, core.replays);
+        read(core, {std::max(core.next, core.pushed - std::min(core.pushed, share)), core.pushed});
     }
-    return bytes;
 }
 
 void ChipDrain::copy_from_dram(const Core& core, const Range& range) {
@@ -439,74 +446,71 @@ void ChipDrain::copy_from_dram(const Core& core, const Range& range) {
     copy_ns_ += now_ns() - start;
 }
 
-uint64_t ChipDrain::read(Core& core, Range range, uint32_t boundary) {
+bool ChipDrain::read(Core& core, Range range) {
     // Reading a whole step from a remote chip takes many clock intervals.
     if (clock_->due()) {
         clock_->sample();
     }
-    if (range.begin > core.next) {
-        telemetry_.skipped += range.begin - core.next;
-        core.next = range.begin;
-    }
-    drop_overwritten(core, ring_records_ / 16);
-    if (core.next > range.begin) {
-        boundary &= ~1u;
-        range.begin = core.next;
-    }
     if (range.begin >= range.end) {
-        return 0;
+        return true;
+    }
+    skip(core, range.begin);
+    core.next = range.end;
+    // Keep a margin for records that the device writes during the read.
+    const uint64_t kept = ring_records_ - ring_records_ / 16;
+    const uint64_t oldest = core.composed - std::min(core.composed, kept);
+    const bool whole = range.begin >= oldest;
+    if (!whole) {
+        const uint64_t first = std::min(oldest, range.end);
+        telemetry_.lost += first - range.begin;
+        range.begin = core.read_from = first;
     }
     const uint64_t start = now_ns();
     copy_from_dram(core, range);
     // `pushed` may become visible before the posted writes land; one more read settles that.
-    const auto all_valid = [&] {
+    const auto count_valid = [&] {
+        size_t count = 0;
         for (size_t i = 0; i < records_.size(); i++) {
-            if (!valid(records_[i], range.begin + i)) {
-                return false;
-            }
+            count += valid(records_[i], range.begin + i) ? 1 : 0;
         }
-        return true;
+        return count;
     };
-    if (!all_valid()) {
+    if (count_valid() != records_.size()) {
         copy_from_dram(core, range);
     }
     telemetry_.read_ns += now_ns() - start;
-    core.next = range.end;
+    allowance_ -= static_cast<double>(records_.size() * sizeof(OpRecord));
 
-    const uint64_t limit = ring_.header().capacity / 8 / sizeof(OpRecord);
-    size_t i = 0;
-    while (i < records_.size()) {
+    rows_.clear();
+    uint32_t replay = core.replays;
+    for (size_t i = records_.size(); i-- > 0;) {
         if (!valid(records_[i], range.begin + i)) {
-            telemetry_.invalid++;
-            i++;
             continue;
         }
-        size_t end = i + 1;
-        while (end < records_.size() && end - i < limit && valid(records_[end], range.begin + end)) {
-            end++;
-        }
-        const RecordsMessage message{
-            .header = {.size = 0, .type = MessageType::Records, .time_ns = now_ns()},
-            .chip = static_cast<uint32_t>(chip_),
-            .x = static_cast<uint16_t>(core.logical.x),
-            .y = static_cast<uint16_t>(core.logical.y),
-            .first = range.begin + i,
-            .count = static_cast<uint32_t>(end - i),
-            .boundary = (i == 0 ? boundary & 1 : 0) | (end == records_.size() ? boundary & 2 : 0)};
-        ring_.write(bytes_of(message), std::as_bytes(std::span(records_).subspan(i, end - i)));
-        telemetry_.read += end - i;
-        i = end;
+        // Records are in order, so counting back from the newest replay restores the number's high bits.
+        replay -= static_cast<uint16_t>(replay - records_[i].trace_replay);
+        rows_.push_back(
+            {.index = range.begin + i,
+             .replay = replay,
+             .opening = opening_,
+             .chip = static_cast<uint8_t>(chip_),
+             .x = static_cast<uint8_t>(core.logical.x),
+             .y = static_cast<uint8_t>(core.logical.y),
+             .record = records_[i]});
     }
-    const uint64_t bytes = records_.size() * sizeof(OpRecord);
-    telemetry_.bytes += bytes;
-    return bytes;
+    std::reverse(rows_.begin(), rows_.end());
+    recorder_.records.append(rows_);
+    telemetry_.read += rows_.size();
+    telemetry_.invalid += records_.size() - rows_.size();
+    return whole && rows_.size() == records_.size();
 }
 
 void ChipDrain::write_telemetry() {
-    telemetry_.header = {.size = 0, .type = MessageType::Telemetry, .time_ns = now_ns()};
+    telemetry_.time_ns = now_ns();
+    telemetry_.opening = opening_;
     telemetry_.chip = static_cast<uint32_t>(chip_);
-    telemetry_.cores = static_cast<uint32_t>(cores_.size());
-    ring_.write(bytes_of(telemetry_));
+    telemetry_.cores = cores_.size();
+    recorder_.telemetry.append(telemetry_);
 }
 
 }  // namespace tt::tt_metal::flight_recorder

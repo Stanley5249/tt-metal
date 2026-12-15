@@ -6,13 +6,14 @@
 
 // Device half of the flight recorder; see hostdev/flight_recorder.h for the record.
 //
-// Every kernel stamps its start and end in L1 and sums its blocking waits in a register-sized static. BRISC
+// Every kernel stamps its start and end in L1, and at level 2 also sums its blocking waits. BRISC
 // firmware reads those after it has told the dispatcher that the core is done, composes one record in L1, and
 // sends records to DRAM while it waits for the next go. A core that never idles sends a batch when its L1 ring
 // is half full. DRAM writes are posted and drained before the next kernel reads the NoC counters.
 //
 // Included at the end of kernel_profiler.hpp, where it replaces the no-op hooks.
 
+#include "api/debug/waypoint.h"
 #include "hostdev/flight_recorder.h"
 
 #if defined(COMPILE_FOR_BRISC) || defined(COMPILE_FOR_NCRISC) || defined(COMPILE_FOR_TRISC)
@@ -61,26 +62,68 @@ struct KernelScope {
     }
 };
 
-// Polls until the wait is over and adds the time. It stays out of line: a kernel waits in many places, and a program
+// Waypoints already enclose every blocking wait of the dataflow API: the name ends in W before the wait and in D after
+// it. The other letters say what it waits for. These stay out of line: a kernel waits in many places, and a program
 // whose binaries outgrow half of the kernel ring in L1 can no longer be loaded while the one before it runs.
-template <uint32_t kind, typename Waiting>
-__attribute__((noinline)) void time_wait(Waiting waiting) {
-    const uint32_t start = clock_low();
-    while (waiting());
-    waits[kind] += clock_low() - start;
+inline uint32_t wait_start;
+__attribute__((noinline)) void wait_begins() { wait_start = clock_low(); }
+template <uint32_t kind>
+__attribute__((noinline)) void wait_ends() {
+    waits[kind] += clock_low() - wait_start;
+}
+
+// A name of three or four letters without its last one, as a number.
+constexpr uint32_t waypoint_subject(const char* name) {
+    uint32_t subject = 0;
+    for (; name[1] != 0; name++) {
+        subject = subject << 8 | static_cast<uint8_t>(name[0]);
+    }
+    return subject;
+}
+constexpr char waypoint_end(const char* name) {
+    while (name[1] != 0) {
+        name++;
+    }
+    return name[0];
+}
+constexpr uint32_t NOT_A_WAIT = 3;
+constexpr uint32_t wait_kind(uint32_t subject) {
+    for (const char* name : {"CRB_", "CWF_"}) {
+        if (subject == waypoint_subject(name)) {
+            return WAIT_CB;
+        }
+    }
+    for (const char* name : {"NS_", "NSM_", "NSD_"}) {
+        if (subject == waypoint_subject(name)) {
+            return WAIT_SEM;
+        }
+    }
+    // Barriers for reads, writes, sent writes, atomics and all of them, also by transaction id.
+    for (const char* name : {"NRB_", "NWB_", "NWF_", "NAB_", "NFB_", "NBT_", "NWT_", "NFT_"}) {
+        if (subject == waypoint_subject(name)) {
+            return WAIT_NOC;
+        }
+    }
+    return NOT_A_WAIT;
+}
+
+template <uint32_t subject, char end>
+inline __attribute__((always_inline)) void waypoint() {
+    constexpr uint32_t kind = wait_kind(subject);
+    if constexpr (kind != NOT_A_WAIT && end == 'W') {
+        wait_begins();
+    } else if constexpr (kind != NOT_A_WAIT && end == 'D') {
+        wait_ends<kind>();
+    }
 }
 
 #undef DeviceZoneScopedMainChildN
 #define DeviceZoneScopedMainChildN(name) flight_recorder::KernelScope flight_recorder_kernel_scope;
 
-#if FLIGHT_RECORDER >= 2 && !defined(COMPILE_FOR_TRISC)
-#undef FLIGHT_RECORDER_WAIT
-#define FLIGHT_RECORDER_WAIT(kind, waiting)                                                    \
-    do {                                                                                       \
-        if (waiting) {                                                                         \
-            flight_recorder::time_wait<flight_recorder::WAIT_##kind>([=] { return waiting; }); \
-        }                                                                                      \
-    } while (0)
+#if FLIGHT_RECORDER >= 2 && !defined(COMPILE_FOR_TRISC) && !defined(WATCHER_ENABLED)
+#undef WAYPOINT
+#define WAYPOINT(name) \
+    flight_recorder::waypoint<flight_recorder::waypoint_subject(name), flight_recorder::waypoint_end(name)>()
 #endif
 
 #elif defined(COMPILE_FOR_BRISC) && !defined(KERNEL_BUILD)
@@ -213,7 +256,15 @@ __attribute__((noinline)) void init() {
 __attribute__((noinline)) void trace_replayed() {
     volatile tt_l1_ptr Control* c = control();
     const uint32_t replay = c->trace_replays + 1;
-    c->trace_mark[replay % TRACE_MARKS] = composed;
+    uint32_t high;
+    uint32_t low;
+    read_clock(high, low);
+    volatile tt_l1_ptr TraceMark* mark = &staging()->marks[replay % TRACE_MARKS];
+    mark->composed = composed;
+    mark->begin_lo = low;
+    mark->begin_hi = high;
+    mark->end_lo = c->last_end_lo;
+    mark->end_hi = c->last_end_hi;
     c->trace_replays = replay;
 }
 
@@ -333,6 +384,9 @@ __attribute__((noinline)) void compose() {
     const uint32_t sequence = composed & 0xFFFF;
     *record = sequence | (((w.check ^ (w.check >> 16)) ^ sequence) << 16);
 
+    const uint32_t end_lo = now - newest;
+    c->last_end_lo = end_lo;
+    c->last_end_hi = now_hi - (end_lo > now);
     composed++;
     c->composed = composed;
     if (composed - pushed >= PUSH_BATCH) {

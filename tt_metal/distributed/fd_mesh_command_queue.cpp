@@ -24,6 +24,7 @@
 #include "buffer.hpp"
 #include "device.hpp"
 #include "impl/device/device_impl.hpp"
+#include "impl/flight_recorder/recorder.hpp"
 #include "llrt.hpp"
 #include "impl/context/metal_context.hpp"
 #include "dispatch/dispatch_settings.hpp"
@@ -1971,12 +1972,10 @@ void FDMeshCommandQueue::record_end() {
                 size = hal.get_dev_size(core_type, tt::tt_metal::HalL1MemAddrType::KERNEL_CONFIG);
             }
             ringbuffer_configs.push_back({start, size});
-            if (core_type == HalProgrammableCoreType::TENSIX) {
-                experimental::flight_recorder::instant("trace.ring", {size});
-            }
         }
         SimpleTraceAllocator allocator{ringbuffer_configs};
         allocator.allocate_trace_programs(hal, trace_nodes);
+        flight_recorder::trace_recorded(trace_nodes, ringbuffer_configs.front().size);
 
         // Each device range produces an independent trace byte stream, so reset the prefetcher
         // cache manager to give each range a clean slate.

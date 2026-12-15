@@ -34,7 +34,6 @@ void py_module(nb::module_& mod) {
         nb::arg("args") = metal::Args{},
         nb::arg("text") = "",
         "Records a moment.");
-    mod.def("counter", &metal::counter, nb::arg("name"), nb::arg("value"), "Records a value that changes over time.");
 }
 
 }  // namespace ttnn::flight_recorder

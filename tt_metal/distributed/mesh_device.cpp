@@ -1766,7 +1766,7 @@ void MeshDeviceImpl::begin_mesh_trace(uint8_t cq_id, const MeshTraceId& trace_id
 
 void MeshDeviceImpl::end_mesh_trace(uint8_t cq_id, const MeshTraceId& trace_id) {
     TracyTTMetalEndMeshTrace(*this, this->get_device_ids(), *trace_id);
-    experimental::flight_recorder::instant("trace.end", {*trace_id});
+    const experimental::flight_recorder::Scope recorder_scope("trace.end", {*trace_id});
 
     // Register the trace on any exit, including thrown exceptions, so subsequent allocations are treated
     // conservatively until the trace is released.

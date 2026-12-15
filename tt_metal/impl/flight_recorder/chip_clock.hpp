@@ -8,7 +8,7 @@
 
 #include <tt-umd/types/xy_pair.hpp>
 
-#include "impl/flight_recorder/ring.hpp"
+#include "impl/flight_recorder/stream.hpp"
 
 namespace tt {
 class Cluster;
@@ -16,12 +16,17 @@ class Cluster;
 
 namespace tt::tt_metal::flight_recorder {
 
-// Reads a chip's Tensix wall clock beside the host clock and writes the pairs to the ring.
+// Reads a chip's Tensix wall clock beside the host clock and writes the pairs to a stream.
 class ChipClock {
 public:
     // Reads the clock of the core `target`, whose recorder control block is at `control_address`.
     ChipClock(
-        RingWriter& ring, const Cluster& cluster, const tt_cxy_pair& target, uint64_t control_address, bool remote);
+        Stream<ClockRow>& stream,
+        const Cluster& cluster,
+        const tt_cxy_pair& target,
+        uint64_t control_address,
+        uint32_t opening,
+        bool remote);
 
     // Reads the clock, and writes the reading when the rate has changed or `last` is set.
     //
@@ -54,9 +59,10 @@ private:
     void learn_rate(const Anchor& anchor);
     void calibrate(uint64_t control_address);
 
-    RingWriter& ring_;
+    Stream<ClockRow>& stream_;
     const Cluster& cluster_;
     tt_cxy_pair target_;
+    uint32_t opening_;
     bool remote_;
     int64_t offset_ = 0;
     int64_t offset_error_ = 0;

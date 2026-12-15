@@ -11,6 +11,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "impl/flight_recorder/stream.hpp"
+
 namespace tt::tt_metal::flight_recorder {
 
 // Decides which trace replays the chips' drain threads read when they cannot read all of them.
@@ -21,7 +23,7 @@ namespace tt::tt_metal::flight_recorder {
 // step.
 class ReplaySampler {
 public:
-    static constexpr uint32_t ALWAYS_READ = 2;
+    static constexpr uint32_t ALWAYS_READ = 16;    // first replays of a trace, so a rare trace has enough samples
     static constexpr uint32_t HISTORY = 1u << 14;  // decisions kept, far more replays than a chip remembers
 
     // Starts over with `chips` drain threads and a period of one.
@@ -30,7 +32,11 @@ public:
     // Numbers the next replay of `trace` and decides on it. The first number is 1, as on the device.
     uint64_t submit(uint64_t trace);
 
-    bool sampled(uint32_t replay) const;
+    struct Decision {
+        uint64_t trace = 0;
+        ReadReason reason = ReadReason::Skipped;  // Skipped, Sampled or First
+    };
+    Decision decision(uint32_t replay) const;
 
     // Says that `chip` keeps up with one replay in `period`, a power of two. The slowest chip counts.
     void set_period(size_t chip, uint32_t period);
@@ -45,7 +51,11 @@ private:
     std::unordered_map<uint64_t, uint32_t> counts_;
     std::vector<uint32_t> periods_;
     std::atomic<uint32_t> period_ = 1;
-    std::array<std::atomic<bool>, HISTORY> decisions_{};
+    struct Slot {
+        std::atomic<uint64_t> trace;
+        std::atomic<ReadReason> reason;
+    };
+    std::array<Slot, HISTORY> decisions_{};
 };
 
 }  // namespace tt::tt_metal::flight_recorder

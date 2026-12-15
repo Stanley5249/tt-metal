@@ -11,10 +11,11 @@
 
 // The flight recorder keeps one bounded timeline of host and device work while a program runs.
 //
-// TT_METAL_FLIGHT_RECORDER=<directory> turns it on. Each process then owns two files there:
-//   <pid>.ring        a fixed-size memory-mapped ring of binary messages (impl/flight_recorder/ring.hpp)
-//   <pid>.defs.jsonl  one JSON line per name, op, and chip that the ring refers to by number
-// A reader may follow the ring live or open it after the process died. Writers never wait for a reader.
+// TT_METAL_FLIGHT_RECORDER=<directory> turns it on. Each process then owns the folder <directory>/<pid>:
+//   <stream>.<number>   rows of one kind, such as op records or host events (impl/flight_recorder/stream.hpp)
+//   definitions.jsonl   one JSON line per text, op, and chip that the rows refer to by number
+//   settings            what a tool may change while the process runs (impl/flight_recorder/process.hpp)
+// A reader may follow the files live or open them after the process died. Writers never wait for a reader.
 //
 // Times are CLOCK_MONOTONIC nanoseconds, which other processes on the host can produce too.
 
@@ -31,10 +32,9 @@ bool enabled();
 
 uint64_t now_ns();
 
-// `text` is stored with the event; keep it short, because it occupies the ring.
+// `text` is written once and then referred to by number, so use texts that repeat where possible.
 void span(std::string_view name, uint64_t start_ns, uint64_t end_ns, const Args& args = {}, std::string_view text = {});
 void instant(std::string_view name, const Args& args = {}, std::string_view text = {});
-void counter(std::string_view name, double value);
 
 // Appends a JSON object to the definitions file. The caller serializes it.
 void define(std::string_view json_line);

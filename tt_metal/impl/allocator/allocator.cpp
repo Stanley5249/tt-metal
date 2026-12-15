@@ -8,7 +8,7 @@
 #include <tt-metalium/experimental/range_lockstep_allocation/buffer.hpp>
 #include "allocator_state.hpp"
 #include <tt-metalium/experimental/allocation_context.hpp>
-#include <tt-metalium/experimental/flight_recorder.hpp>
+#include "flight_recorder/recorder.hpp"
 #include "allocator_types.hpp"
 #include <tt-metalium/buffer.hpp>
 #include "impl/buffers/buffer_impl.hpp"
@@ -291,7 +291,7 @@ DeviceAddr AllocatorImpl::allocate_buffer(Buffer* buffer) {
         }
     }
     allocated_buffers_.insert(buffer);
-    this->record_memory_event("buffer.allocate", buffer_type, address, size);
+    flight_recorder::buffer_event("buffer.allocate", buffer_type, address, size, this);
     if (tracking_enabled_ && !unsafe_tracked_ids_by_manager_and_trace_.empty()) [[unlikely]] {
         this->record_allocation_if_unsafe(buffer);
     }
@@ -328,38 +328,10 @@ void AllocatorImpl::deallocate_buffer(Buffer* buffer) {
         }
     }
     allocated_buffers_.erase(buffer);
-    this->record_memory_event("buffer.free", buffer_type, address, buffer->aligned_size());
+    flight_recorder::buffer_event("buffer.free", buffer_type, address, buffer->aligned_size(), this);
     if (tracking_enabled_ && !unsafe_allocation_contexts_.empty()) [[unlikely]] {
         this->record_deallocation(buffer->unique_id());
     }
-}
-
-void AllocatorImpl::record_memory_event(
-    std::string_view event, BufferType buffer_type, DeviceAddr address, DeviceAddr size) {
-    namespace recorder = experimental::flight_recorder;
-    if (!recorder::enabled()) {
-        return;
-    }
-    recorder::instant(event, {static_cast<uint64_t>(buffer_type), address, size, reinterpret_cast<uintptr_t>(this)});
-    // The state of the bank at a bounded rate; the events above fill in the rest.
-    constexpr uint64_t STATE_INTERVAL_NS = 50'000'000;
-    const uint64_t now = recorder::now_ns();
-    uint64_t& last = last_memory_state_ns_[static_cast<size_t>(buffer_type)];
-    if (now - last < STATE_INTERVAL_NS) {
-        return;
-    }
-    last = now;
-    const auto& manager = buffer_type == BufferType::DRAM    ? dram_manager_
-                          : buffer_type == BufferType::L1    ? l1_manager_
-                          : buffer_type == BufferType::TRACE ? trace_buffer_manager_
-                                                             : l1_small_manager_;
-    const Statistics state = manager->get_statistics();
-    recorder::instant(
-        "memory.state",
-        {static_cast<uint64_t>(buffer_type),
-         state.total_allocated_bytes,
-         state.largest_free_block_bytes,
-         state.total_allocatable_size_bytes});
 }
 
 void AllocatorImpl::deallocate_buffers() {

@@ -404,10 +404,25 @@ bool cb_pages_reservable_at_back(int32_t operand, int32_t num_pages) {
 // clang-format on
 FORCE_INLINE
 void cb_reserve_back(int32_t operand, int32_t num_pages) {
+    uintptr_t pages_acked_ptr = (uintptr_t)get_cb_tiles_acked_ptr(operand);
+
+    // while the producer (write-side interface) is waiting for space to free up "tiles_pushed" is not changing
+    // "tiles_pushed" is updated by the producer only when the tiles are pushed
+    uint32_t pages_received = get_cb_tiles_received_ptr(operand)[0];
+
+    int32_t free_space_pages;
     WAYPOINT("CRBW");
     {
         SYNC_WAIT("SYNC-CB-RESERVE", operand);
-        FLIGHT_RECORDER_WAIT(CB, (invalidate_l1_cache(), !cb_pages_reservable_at_back(operand, num_pages)));
+        do {
+            // uint16_t's here because Tensix updates the val at tiles_acked_ptr as uint16 in llk_pop_tiles
+            // TODO: I think we could have TRISC update tiles_acked_ptr, and we wouldn't need uint16 here
+            invalidate_l1_cache();
+            uint16_t pages_acked = (uint16_t)reg_read(pages_acked_ptr);
+            uint16_t free_space_pages_wrap =
+                get_local_cb_interface(operand).fifo_num_pages - (pages_received - pages_acked);
+            free_space_pages = (int32_t)free_space_pages_wrap;
+        } while (free_space_pages < num_pages);
     }
     WAYPOINT("CRBD");
 }
@@ -462,10 +477,17 @@ bool cb_pages_available_at_front(int32_t operand, int32_t num_pages) {
 // clang-format on
 FORCE_INLINE
 void cb_wait_front(int32_t operand, int32_t num_pages) {
+    uint32_t pages_acked = get_cb_tiles_acked_ptr(operand)[0];
+    uintptr_t pages_received_ptr = (uintptr_t)get_cb_tiles_received_ptr(operand);
+
+    uint16_t pages_received;
+
     WAYPOINT("CWFW");
     {
         SYNC_WAIT("SYNC-CB-WAIT", operand);
-        FLIGHT_RECORDER_WAIT(CB, !cb_pages_available_at_front(operand, num_pages));
+        do {
+            pages_received = ((uint16_t)reg_read(pages_received_ptr)) - pages_acked;
+        } while (pages_received < num_pages);
     }
     WAYPOINT("CWFD");
 }
@@ -1905,7 +1927,7 @@ void noc_async_read_barrier(uint8_t noc = noc_index) {
             invalidate_l1_cache();
         } while (!ncrisc_dynamic_noc_reads_flushed(noc));
     } else {
-        FLIGHT_RECORDER_WAIT(NOC, !ncrisc_noc_reads_flushed(noc));
+        while (!ncrisc_noc_reads_flushed(noc));
     }
     invalidate_l1_cache();
     WAYPOINT("NRBD");
@@ -1935,7 +1957,7 @@ void noc_async_write_barrier(uint8_t noc = noc_index) {
             invalidate_l1_cache();
         } while (!ncrisc_dynamic_noc_nonposted_writes_flushed(noc));
     } else {
-        FLIGHT_RECORDER_WAIT(NOC, !ncrisc_noc_nonposted_writes_flushed(noc));
+        while (!ncrisc_noc_nonposted_writes_flushed(noc));
     }
     invalidate_l1_cache();
     WAYPOINT("NWBD");
@@ -1964,7 +1986,7 @@ void noc_async_writes_flushed(uint8_t noc = noc_index) {
             invalidate_l1_cache();
         } while (!ncrisc_dynamic_noc_nonposted_writes_sent(noc));
     } else {
-        FLIGHT_RECORDER_WAIT(NOC, !ncrisc_noc_nonposted_writes_sent(noc));
+        while (!ncrisc_noc_nonposted_writes_sent(noc));
     }
     invalidate_l1_cache();
     WAYPOINT("NWFD");
@@ -2018,7 +2040,7 @@ void noc_async_atomic_barrier(uint8_t noc_idx = noc_index) {
             invalidate_l1_cache();
         } while (!ncrisc_dynamic_noc_nonposted_atomics_flushed(noc_idx));
     } else {
-        FLIGHT_RECORDER_WAIT(NOC, !ncrisc_noc_nonposted_atomics_flushed(noc_idx));
+        while (!ncrisc_noc_nonposted_atomics_flushed(noc_idx));
     }
     invalidate_l1_cache();
     WAYPOINT("NABD");
@@ -2060,15 +2082,15 @@ void noc_async_full_barrier(uint8_t noc_idx = noc_index) {
         WAYPOINT("NFBD");
     } else {
         WAYPOINT("NFBW");
-        FLIGHT_RECORDER_WAIT(NOC, !ncrisc_noc_reads_flushed(noc_idx));
+        while (!ncrisc_noc_reads_flushed(noc_idx));
         WAYPOINT("NFCW");
-        FLIGHT_RECORDER_WAIT(NOC, !ncrisc_noc_nonposted_writes_sent(noc_idx));
+        while (!ncrisc_noc_nonposted_writes_sent(noc_idx));
         WAYPOINT("NFDW");
-        FLIGHT_RECORDER_WAIT(NOC, !ncrisc_noc_nonposted_writes_flushed(noc_idx));
+        while (!ncrisc_noc_nonposted_writes_flushed(noc_idx));
         WAYPOINT("NFEW");
-        FLIGHT_RECORDER_WAIT(NOC, !ncrisc_noc_nonposted_atomics_flushed(noc_idx));
+        while (!ncrisc_noc_nonposted_atomics_flushed(noc_idx));
         WAYPOINT("NFFW");
-        FLIGHT_RECORDER_WAIT(NOC, !ncrisc_noc_posted_writes_sent(noc_idx));
+        while (!ncrisc_noc_posted_writes_sent(noc_idx));
         WAYPOINT("NFBD");
     }
 }
@@ -2095,7 +2117,9 @@ void noc_semaphore_wait(volatile tt_l1_ptr uint32_t* sem_addr, uint32_t val) {
     WAYPOINT("NSW");
     {
         SYNC_WAIT("SYNC-SEM-WAIT", reinterpret_cast<uintptr_t>(sem_addr));
-        FLIGHT_RECORDER_WAIT(SEM, (invalidate_l1_cache(), (*sem_addr) != val));
+        do {
+            invalidate_l1_cache();
+        } while ((*sem_addr) != val);
     }
     WAYPOINT("NSD");
 }
@@ -2122,7 +2146,9 @@ void noc_semaphore_wait_min(volatile tt_l1_ptr uint32_t* sem_addr, uint32_t val)
     WAYPOINT("NSMW");
     {
         SYNC_WAIT("SYNC-SEM-WAIT", reinterpret_cast<uintptr_t>(sem_addr));
-        FLIGHT_RECORDER_WAIT(SEM, (invalidate_l1_cache(), (*sem_addr) < val));
+        do {
+            invalidate_l1_cache();
+        } while ((*sem_addr) < val);
     }
     WAYPOINT("NSMD");
 }
@@ -2579,7 +2605,9 @@ void noc_async_read_barrier_with_trid(uint32_t trid, uint8_t noc = noc_index) {
     // Order the counter poll after the NIU processes the read issue.
     // The NOC_CMD_CTRL read-back value must be used; an unused read is insufficient on Blackhole.
     while (!noc_cmd_buf_ready(noc, read_cmd_buf));
-    FLIGHT_RECORDER_WAIT(NOC, !ncrisc_noc_read_with_transaction_id_flushed(noc, trid));
+    while (!ncrisc_noc_read_with_transaction_id_flushed(noc, trid)) {
+        continue;
+    }
     invalidate_l1_cache();
     WAYPOINT("NBTD");
 }
@@ -2729,7 +2757,9 @@ void noc_async_write_barrier_with_trid(uint32_t trid, uint8_t noc = noc_index) {
     if constexpr (write_reg_cmd_buf != write_cmd_buf) {
         while (!noc_cmd_buf_ready(noc, write_reg_cmd_buf));
     }
-    FLIGHT_RECORDER_WAIT(NOC, !ncrisc_noc_nonposted_write_with_transaction_id_flushed(noc, trid));
+    while (!ncrisc_noc_nonposted_write_with_transaction_id_flushed(noc, trid)) {
+        continue;
+    }
     invalidate_l1_cache();
     WAYPOINT("NWTD");
 }
