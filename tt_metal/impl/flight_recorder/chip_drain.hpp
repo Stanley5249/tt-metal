@@ -7,6 +7,7 @@
 #include <array>
 #include <condition_variable>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -75,11 +76,14 @@ private:
     // These return the bytes they read.
     uint64_t drain(double allowance);
     uint64_t drain_all();
-    uint64_t drain_sampled(uint32_t replays);
+    uint64_t drain_sampled(uint32_t replays, uint64_t deadline = std::numeric_limits<uint64_t>::max());
     uint64_t drain_newest(double allowance);
     uint64_t drain_rest(uint64_t start);
     uint64_t read(Core& core, Range range, uint32_t boundary);
 
+    uint32_t started_replays() const;
+    uint32_t oldest_mark() const;
+    static uint64_t mark(const Core& core, uint32_t replay);
     bool replay_ranges(uint32_t replay, std::vector<Range>& ranges) const;
     void copy_from_dram(const Core& core, const Range& range);
     void drop_overwritten(Core& core, uint64_t margin);
@@ -100,6 +104,7 @@ private:
 
     std::vector<::flight_recorder::OpRecord> records_;
     uint32_t last_replay_ = 0;  // sampled replays up to this one are done
+    uint32_t read_whole_until_ = 0;  // replays up to this one are read even when the sampler skips them
     uint32_t replays_at_last_drain_ = 0;
     uint32_t period_ = 1;
     uint64_t demand_since_ = 0;

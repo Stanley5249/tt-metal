@@ -40,6 +40,7 @@ void define_op(
     line["kind"] = "op";
     line["program"] = number;
     line["name"] = op.name;
+    line["cores"] = metal::tensix_cores(program);
     auto& attributes = line["attributes"] = nlohmann::json::object();
     for (const auto& [name, value] : op.attributes) {
         attributes[name] = value.substr(0, MAX_ATTRIBUTE);

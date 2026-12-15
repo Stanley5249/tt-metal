@@ -47,6 +47,9 @@ struct ProgramNumber {
 };
 ProgramNumber number_program(const Program& program);
 
+// How many Tensix cores record the program, so that a reader notices an op whose records are partly missing.
+uint32_t tensix_cores(const Program& program);
+
 // Records that the next trace or command list replay was sent, as "trace.submit" with the number that every core
 // gives the replay's records. Numbers restart when devices open.
 void replay_submitted(uint64_t buffer_address);

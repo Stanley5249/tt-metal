@@ -18,6 +18,7 @@
 #include <tt-metalium/program.hpp>
 #include <tt_stl/assert.hpp>
 
+#include "impl/context/metal_context.hpp"
 #include "impl/program/program_impl.hpp"
 
 namespace tt::tt_metal::flight_recorder {
@@ -172,6 +173,12 @@ void replay_submitted(uint64_t buffer_address) {
 ProgramNumber number_program(const Program& program) {
     impl::Recorder* recorder = impl::Recorder::get();
     return recorder != nullptr ? recorder->number_program(program.impl().get_id()) : ProgramNumber{};
+}
+
+uint32_t tensix_cores(const Program& program) {
+    const uint32_t index =
+        MetalContext::instance().hal().get_programmable_core_type_index(HalProgrammableCoreType::TENSIX);
+    return static_cast<uint32_t>(program.impl().logical_cores().at(index).size());
 }
 
 }  // namespace tt::tt_metal::experimental::flight_recorder

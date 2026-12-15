@@ -287,13 +287,9 @@ void ChipDrain::update_period(uint64_t now, double rate) {
 uint64_t ChipDrain::drain(double allowance) {
     uint64_t pending = 0;
     uint64_t deepest = 0;
-    uint32_t replays = std::numeric_limits<uint32_t>::max();
     for (const Core& core : cores_) {
         pending += (core.pushed - core.next) * sizeof(OpRecord);
         deepest = std::max(deepest, core.composed - core.next);
-        if (core.composed != 0) {
-            replays = std::min(replays, core.replays);
-        }
     }
     if (pending == 0) {
         return 0;
@@ -301,7 +297,8 @@ uint64_t ChipDrain::drain(double allowance) {
     if (sampler_.period() <= 1 && static_cast<double>(pending) <= allowance) {
         return drain_all();
     }
-    if (replays == std::numeric_limits<uint32_t>::max() || replays < 2 || replays == replays_at_last_drain_) {
+    const uint32_t replays = started_replays();
+    if (replays < 2 || replays == replays_at_last_drain_) {
         // Without trace replays to sample by, keep the newest records of an eager workload.
         return deepest < ring_records_ / 2 || allowance <= 0 ? 0 : drain_newest(allowance);
     }
@@ -311,19 +308,20 @@ uint64_t ChipDrain::drain(double allowance) {
 uint64_t ChipDrain::drain_all() {
     uint64_t bytes = 0;
     for (Core& core : cores_) {
+        // Cores stop at different ops here, so a later sampled read has to finish the replays they are in.
+        read_whole_until_ = std::max(read_whole_until_, core.replays);
         bytes += read(core, {core.next, core.pushed}, 0);
     }
     return bytes;
 }
 
 // Reads the sampled replays that every core has finished, oldest first. A replay ends where the next one starts.
-uint64_t ChipDrain::drain_sampled(uint32_t replays) {
-    const uint32_t oldest = replays >= TRACE_MARKS ? replays - TRACE_MARKS + 1 : 1;
+uint64_t ChipDrain::drain_sampled(uint32_t replays, uint64_t deadline) {
     std::vector<Range> ranges;
     uint64_t bytes = 0;
-    for (uint32_t replay = std::max(last_replay_ + 1, oldest); replay < replays; replay++) {
-        if (sampler_.sampled(replay)) {
-            if (!replay_ranges(replay, ranges)) {
+    for (uint32_t replay = std::max(last_replay_ + 1, oldest_mark()); replay < replays; replay++) {
+        if (replay <= read_whole_until_ || sampler_.sampled(replay)) {
+            if (now_ns() > deadline || !replay_ranges(replay, ranges)) {
                 break;
             }
             for (size_t i = 0; i < cores_.size(); i++) {
@@ -336,18 +334,40 @@ uint64_t ChipDrain::drain_sampled(uint32_t replays) {
     return bytes;
 }
 
+// The newest trace replay that has reached every core, or 0.
+uint32_t ChipDrain::started_replays() const {
+    uint32_t replays = std::numeric_limits<uint32_t>::max();
+    for (const Core& core : cores_) {
+        if (core.composed != 0) {
+            replays = std::min(replays, core.replays);
+        }
+    }
+    return replays == std::numeric_limits<uint32_t>::max() ? 0 : replays;
+}
+
+// The oldest trace replay whose mark no core has overwritten.
+uint32_t ChipDrain::oldest_mark() const {
+    uint32_t newest = 0;
+    for (const Core& core : cores_) {
+        newest = std::max(newest, core.replays);
+    }
+    return newest >= TRACE_MARKS ? newest - TRACE_MARKS + 1 : 1;
+}
+
+// The index of the first record a core wrote after `replay` arrived. Marks hold the low 32 bits of `composed`. A
+// replay that arrives while the host reads the control block may leave a mark ahead of it.
+uint64_t ChipDrain::mark(const Core& core, uint32_t replay) {
+    const uint32_t low = core.marks[replay % TRACE_MARKS];
+    return core.composed + static_cast<int32_t>(low - static_cast<uint32_t>(core.composed));
+}
+
 // Finds each core's records between two trace replays. Returns false when some are not in DRAM yet.
 bool ChipDrain::replay_ranges(uint32_t replay, std::vector<Range>& ranges) const {
     ranges.clear();
     for (const Core& core : cores_) {
-        // Marks hold the low 32 bits of `composed`. A replay that arrives while the host reads the control block
-        // may leave a mark ahead of it.
-        const auto extend = [&](uint32_t mark) {
-            return core.composed + static_cast<int32_t>(mark - static_cast<uint32_t>(core.composed));
-        };
         Range range{core.pushed, core.pushed};
         if (core.composed != 0) {
-            range = {extend(core.marks[replay % TRACE_MARKS]), extend(core.marks[(replay + 1) % TRACE_MARKS])};
+            range = {mark(core, replay), mark(core, replay + 1)};
         }
         if (range.end > core.pushed) {
             return false;
@@ -357,24 +377,45 @@ bool ChipDrain::replay_ranges(uint32_t replay, std::vector<Range>& ranges) const
     return true;
 }
 
+// Reads the same number of records from every core, or fewer to start at a trace replay.
 uint64_t ChipDrain::drain_newest(double allowance) {
     const uint64_t share =
         std::min<uint64_t>(static_cast<uint64_t>(allowance) / sizeof(OpRecord) / cores_.size(), ring_records_ / 2);
+    const uint32_t replays = started_replays();
+    uint32_t start = oldest_mark();
+    while (start <= replays && std::any_of(cores_.begin(), cores_.end(), [&](const Core& core) {
+               return core.composed != 0 && mark(core, start) + share < core.pushed;
+           })) {
+        start++;
+    }
     uint64_t bytes = 0;
     for (Core& core : cores_) {
-        bytes += read(core, {std::max(core.next, core.pushed - std::min(core.pushed, share)), core.pushed}, 0);
+        const bool replay_fits = start <= replays && core.composed != 0;
+        const uint64_t begin = replay_fits ? mark(core, start) : core.pushed - std::min(core.pushed, share);
+        bytes += read(core, {std::max(core.next, begin), core.pushed}, 0);
     }
     return bytes;
 }
 
+// Reads what is left while the chip closes. When that takes too long, whole replays come first and then the newest
+// records, because half of an op's cores say little about the op.
 uint64_t ChipDrain::drain_rest(uint64_t start) {
-    uint64_t bytes = 0;
-    for (Core& core : cores_) {
-        if (now_ns() - start > FINAL_READ_NS) {
-            telemetry_.skipped += core.pushed - core.next;
-            continue;
-        }
-        bytes += read(core, {core.next, core.pushed}, 0);
+    const uint64_t deadline = start + FINAL_READ_NS;
+    uint64_t pending = 0;
+    for (const Core& core : cores_) {
+        pending += (core.pushed - core.next) * sizeof(OpRecord);
+    }
+    const double speed = copy_ns_ > 0 ? static_cast<double>(copy_bytes_) / copy_ns_ : 0.01;  // bytes per ns
+    if (static_cast<double>(pending) <= speed * FINAL_READ_NS) {
+        return drain_all();
+    }
+    uint64_t bytes = drain_sampled(started_replays(), deadline);
+    const uint64_t now = now_ns();
+    if (now < deadline) {
+        bytes += drain_newest(speed * (deadline - now));
+    }
+    for (const Core& core : cores_) {
+        telemetry_.skipped += core.pushed - core.next;
     }
     return bytes;
 }
