@@ -88,6 +88,7 @@ private:
 
     void run();
     void poll_control();
+    static uint64_t next_interval(uint64_t elapsed_ns, uint32_t replays, const Settings& settings);
     void update_period(uint64_t now, double rate);
 
     // Handles every replay that all cores have left, and the last one too when the chip is closing.
@@ -102,6 +103,7 @@ private:
     void skip(Core& core, uint64_t until);
 
     uint32_t started_replays() const;
+    uint32_t newest_mark() const;
     uint32_t oldest_mark() const;
     void copy_from_dram(const Core& core, const Range& range);
     void write_telemetry();
@@ -122,6 +124,7 @@ private:
     std::vector<::flight_recorder::OpRecord> records_;
     std::vector<RecordRow> rows_;
     std::unordered_map<uint64_t, Usual> usual_;
+    uint64_t poll_ns_ = 0;
     double allowance_ = 0;        // bytes that may still be read now
     double slow_allowance_ = 0;   // the part of them that unusually slow replays may take
     uint32_t next_replay_ = 1;    // replays before this one are finished

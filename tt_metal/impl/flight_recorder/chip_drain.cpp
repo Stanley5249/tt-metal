@@ -159,15 +159,15 @@ void ChipDrain::run() {
         if (now < next_poll && !closing) {
             continue;
         }
-        next_poll = now + settings.poll_us.load(std::memory_order_relaxed) * 1000;
         const auto rate = static_cast<double>(settings.device_bytes_per_second.load(std::memory_order_relaxed));
         // Two seconds of saved allowance cover a whole step of the largest models at low rates.
         const double earned = rate * static_cast<double>(now - last) * 1e-9;
         allowance_ = std::min(allowance_ + earned, rate * 2);
         slow_allowance_ = std::min(slow_allowance_ + earned * SLOW_SHARE, rate * 2 * SLOW_SHARE);
-        last = now;
         if (rate > 0) {
+            const uint32_t before = newest_mark();
             poll_control();
+            poll_ns_ = next_interval(now - last, newest_mark() - before, settings);
             update_period(now, rate);
             finish_replays(now, closing);
             read_tail(now, closing);
@@ -175,11 +175,20 @@ void ChipDrain::run() {
                 report_running();
             }
         }
+        last = now;
+        next_poll = now + poll_ns_;
         if (now >= next_telemetry || closing) {
             write_telemetry();
             next_telemetry = now + 1'000'000'000;
         }
     }
+}
+
+// A poll reads every core, which takes 17 ms on a chip behind Ethernet. So poll no more often than the marks need:
+// again before replays overwrite half of them.
+uint64_t ChipDrain::next_interval(uint64_t elapsed_ns, uint32_t replays, const Settings& settings) {
+    const uint64_t longest = settings.poll_us.load(std::memory_order_relaxed) * uint64_t{1000};
+    return replays == 0 ? longest : std::min(longest, elapsed_ns * (TRACE_MARKS / 2) / replays);
 }
 
 void ChipDrain::poll_control() {
@@ -310,12 +319,18 @@ uint32_t ChipDrain::started_replays() const {
     return replays == std::numeric_limits<uint32_t>::max() ? 0 : replays;
 }
 
-// The oldest trace replay whose mark no core has overwritten.
-uint32_t ChipDrain::oldest_mark() const {
+// The newest trace replay that has reached any core, or 0.
+uint32_t ChipDrain::newest_mark() const {
     uint32_t newest = 0;
     for (const Core& core : cores_) {
         newest = std::max(newest, core.replays);
     }
+    return newest;
+}
+
+// The oldest trace replay whose mark no core has overwritten.
+uint32_t ChipDrain::oldest_mark() const {
+    const uint32_t newest = newest_mark();
     return newest >= TRACE_MARKS ? newest - TRACE_MARKS + 1 : 1;
 }
 

@@ -66,7 +66,7 @@ Settings* map_settings(const std::filesystem::path& path) {
     return new (base) Settings{
         .device_bytes_per_second = env_number("TT_METAL_FLIGHT_RECORDER_MBPS", 32) * 1'000'000,
         .replay_period = static_cast<uint32_t>(env_number("TT_METAL_FLIGHT_RECORDER_REPLAY_PERIOD", 1)),
-        .poll_us = static_cast<uint32_t>(env_number("TT_METAL_FLIGHT_RECORDER_POLL_US", 20000))};
+        .poll_us = static_cast<uint32_t>(env_number("TT_METAL_FLIGHT_RECORDER_POLL_US", 100000))};
 }
 
 }  // namespace
