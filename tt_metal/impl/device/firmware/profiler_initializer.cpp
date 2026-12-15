@@ -14,6 +14,7 @@
 #include "profiler/profiler_state.hpp"
 #include "profiler/tt_metal_profiler.hpp"
 #include "profiler/profiler_state_manager.hpp"
+#include "flight_recorder/recorder.hpp"
 
 namespace tt::tt_metal {
 
@@ -69,6 +70,7 @@ void ProfilerInitializer::init(
                 descriptor_->metal_context(), std::vector<IDevice*>(devices_.begin(), devices_.end()));
         }
     }
+    flight_recorder::start_devices(descriptor_->env_impl(), devices_);
 #endif
 
     initialized_ = true;
@@ -83,6 +85,7 @@ void ProfilerInitializer::teardown(std::unordered_set<InitializerKey>& init_done
     TT_FATAL(
         !init_done.contains(InitializerKey::Fabric),
         "ProfilerInitializer must be torn down after FabricFirmwareInitializer");
+    flight_recorder::stop_devices();
     if (getDeviceProfilerState(descriptor_->env_impl())) {
         // Read profiler results from dispatch cores
         for (auto* dev : devices_) {
