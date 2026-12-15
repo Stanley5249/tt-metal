@@ -4,8 +4,10 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -188,6 +190,10 @@ private:
     void remove_unsafe_tracked_id(size_t buffer_unique_id);
     void verify_safe_allocation() const;
     void record_allocation_if_unsafe(Buffer* buffer);
+
+    // Writes one flight recorder event, and the bank's totals at a bounded rate. The caller holds mutex_.
+    void record_memory_event(std::string_view event, BufferType buffer_type, DeviceAddr address, DeviceAddr size);
+    std::array<uint64_t, 5> last_memory_state_ns_{};  // indexed by BufferType
     void record_deallocation(size_t buffer_unique_id);
     void record_all_deallocations();
     void retire_buffer_if_unreferenced(size_t buffer_unique_id);

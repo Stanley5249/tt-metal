@@ -53,6 +53,7 @@
 #include "tt_metal/tools/profiler/tt_metal_tracy.hpp"
 #include "tt_metal/impl/device/dispatch.hpp"
 #include "llrt/tt_cluster.hpp"
+#include <tt-metalium/experimental/flight_recorder.hpp>
 #include <tt-metalium/graph_tracking.hpp>
 #include <internal/mesh_device.hpp>
 #include <impl/dispatch/dispatch_mem_map.hpp>
@@ -846,6 +847,7 @@ void FDMeshCommandQueue::throw_if_reader_failed() {
 
 void FDMeshCommandQueue::finish_nolock(ttsl::Span<const SubDeviceId> sub_device_ids) {
     ZoneScopedN("FDMeshCommandQueue::finish_nolock");
+    const experimental::flight_recorder::Scope recorder_scope("queue.finish", {id_});
 
     if (this->get_target_device_type() == tt::TargetDevice::Mock ||
         this->get_target_device_type() == tt::TargetDevice::Emule) {
@@ -1828,6 +1830,7 @@ void FDMeshCommandQueue::submit_replay_buffer(
     const std::vector<SubDeviceId>& sub_device_ids,
     const MeshBuffer& buffer) {
     const auto num_sub_devices = static_cast<uint32_t>(sub_device_ids.size());
+    experimental::flight_recorder::replay_submitted(buffer.address());
     auto& sub_device_cq_owner = cq_shared_state_->sub_device_cq_owner;
     for (auto sub_device_id : sub_device_ids) {
         auto& sub_device = sub_device_cq_owner[*sub_device_id];
@@ -1968,6 +1971,9 @@ void FDMeshCommandQueue::record_end() {
                 size = hal.get_dev_size(core_type, tt::tt_metal::HalL1MemAddrType::KERNEL_CONFIG);
             }
             ringbuffer_configs.push_back({start, size});
+            if (core_type == HalProgrammableCoreType::TENSIX) {
+                experimental::flight_recorder::instant("trace.ring", {size});
+            }
         }
         SimpleTraceAllocator allocator{ringbuffer_configs};
         allocator.allocate_trace_programs(hal, trace_nodes);

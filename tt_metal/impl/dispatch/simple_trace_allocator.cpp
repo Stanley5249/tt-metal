@@ -9,6 +9,8 @@
 #include <set>
 #include <tuple>
 
+#include <tt-metalium/experimental/flight_recorder.hpp>
+
 #include "hal/generated/dev_msgs.hpp"
 #include "llrt/hal.hpp"
 
@@ -238,6 +240,8 @@ void SimpleTraceAllocator::allocate_trace_programs_on_subdevice(
         node.dispatch_metadata.nonbinary_kernel_config_addrs.resize(programmable_core_count);
 
         bool all_binaries_cached = true;
+        uint64_t sent_binary_bytes = 0;
+        std::optional<uint32_t> waits_for;
 
         for (uint32_t index = 0; index < programmable_core_count; index++) {
             auto core_type = hal.get_programmable_core_type(index);
@@ -281,6 +285,7 @@ void SimpleTraceAllocator::allocate_trace_programs_on_subdevice(
                     allocator.update_region_trace_idx(*mem_addr, i);
                 } else {
                     all_binaries_cached = false;
+                    sent_binary_bytes += binary_size;
                     // If this binary won't be used again later in the trace, treat it as
                     // short-lived and pack it top-down. Otherwise allocate bottom-up so it can
                     // remain cached for future invocations of the same program.
@@ -376,7 +381,16 @@ void SimpleTraceAllocator::allocate_trace_programs_on_subdevice(
                 node.dispatch_metadata.stall_before_program = true;
             }
             last_stall_idx = combined_sync_idx;
+            waits_for = combined_sync_idx;
         }
+        // What the dispatcher must do before this launch: the binary bytes it resends, and the program that has to
+        // finish first, with its distance. A wait on a close program leaves the cores idle.
+        experimental::flight_recorder::instant(
+            "trace.launch",
+            {node.program_runtime_id,
+             sent_binary_bytes,
+             waits_for.has_value() ? trace_nodes[*waits_for]->program_runtime_id : 0,
+             waits_for.has_value() ? i - *waits_for : 0});
         expected_workers_completed += node.num_workers;
         subdevice_launch_window.push_back(i);
         if (subdevice_launch_window.size() > max_queued_programs) {
