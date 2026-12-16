@@ -57,6 +57,27 @@ void buffer_event(
 // when program counters are sampled.
 void trace_recorded(IDevice& device, const std::vector<TraceNode*>& nodes);
 
+// Which parts of the run the host reads.
+//
+// TT_METAL_FLIGHT_RECORDER_READ chooses time slots at random, whatever runs in them:
+//
+//   auto   as many as the link and the byte budget allow (default)
+//   all    all of them
+//   1/8    one of eight; any power of two
+//   none   none
+//
+// TT_METAL_FLIGHT_RECORDER_SLOW also reads each trace replay that took more than so many times as long as the latest
+// others of its trace, such as 1.25. A replay lasts until the next one begins to run, so work between two replays
+// makes the first one slow. The chip's rings still hold it when the host finds out. 0 turns this off (default).
+struct ReadPolicy {
+    static constexpr uint32_t NEVER = 64;
+    bool automatic = true;
+    uint32_t level = 0;  // one slot in 2^level is read, unless automatic
+    double slow = 0;
+
+    static ReadPolicy from_environment();
+};
+
 // The one recorder of this process. It writes to <TT_METAL_FLIGHT_RECORDER>/<pid>/.
 class Recorder {
 public:
@@ -74,8 +95,10 @@ public:
     // run of any length fits on a disk.
     const uint64_t bytes_per_second;
     const uint64_t halving_bytes;
+    const ReadPolicy policy;
     uint8_t openings = 0;
     std::atomic<uint64_t> replays_submitted = 0;
+    std::array<std::atomic<uint64_t>, 4096> replay_buffers{};  // what the latest replays sent, by their number
 
 private:
     struct TextHash {
@@ -100,7 +123,9 @@ public:
     Stream<EventRow> captures;  // the events around the capture of a trace
     Stream<TelemetryRow> telemetry;
     Stream<SampledRow> samples;
-    const std::array<StreamWriter*, 7> streams{&records, &replays, &clocks, &events, &captures, &telemetry, &samples};
+    Stream<ReadRow> reads;
+    const std::array<StreamWriter*, 8> streams{
+        &records, &replays, &clocks, &events, &captures, &telemetry, &samples, &reads};
 };
 
 }  // namespace flight_recorder

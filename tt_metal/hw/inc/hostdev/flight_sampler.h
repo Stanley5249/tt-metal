@@ -9,6 +9,12 @@
 // over the NoC at a fixed period, and writes one row per tick to a ring in DRAM. The cores that run the workload do
 // nothing for it. The sampler never waits for the host, so a slow host loses the oldest rows.
 //
+// Rows travel in blocks of a fixed size, compressed without loss. Most registers change little between two ticks, so
+// each word of a row is rotated left by one bit, which moves the flag of a program counter out of the way, and stored
+// as its difference from the same word of the page's previous row. The difference, with its sign in the lowest bit,
+// takes 0, 1, 2 or 4 bytes, and two bits say which. The first row of each page in a block is stored against zeros, so a
+// host can decode every block alone.
+//
 // A list has pages, and each tick reads the next page. So one sampler can cover more registers at a lower rate.
 
 #include <cstdint>
@@ -17,23 +23,37 @@ namespace flight_recorder {
 
 constexpr uint32_t SAMPLE_VALUES = 64;
 constexpr uint32_t SAMPLE_PAGES = 16;
-constexpr uint32_t SAMPLE_BATCH = 16;  // rows that wait in L1 before they go to DRAM
+constexpr uint32_t SAMPLE_BLOCK_BYTES = 16 << 10;
 
-// Times are cycles of the sampler's own wall clock. A tick first reads the wall clock of the first Tensix core, which
-// op records use, and then the registers in order.
-struct SampleRow {
-    uint32_t index;  // number of the tick in the sampler's lifetime
-    uint16_t page;
-    uint16_t worker_cycles;  // from `begin` until the worker's clock arrived; 65535 if longer
-    uint32_t begin_lo;
-    uint32_t begin_hi;
-    uint32_t worker_lo;
-    uint32_t worker_hi;
-    uint32_t cycles;  // from `begin` until the last value arrived
-    uint32_t check;   // makes the XOR of the row's words zero
-    uint32_t values[SAMPLE_VALUES];
+// The words that start each row. Times are cycles of the sampler's own wall clock. A tick first reads the wall clock of
+// the first Tensix core, which op records use, and then the registers in order.
+enum SampleWord : uint32_t {
+    SAMPLE_BEGIN_LO,
+    SAMPLE_BEGIN_HI,
+    SAMPLE_WORKER_LO,
+    SAMPLE_WORKER_HI,
+    SAMPLE_WORKER_CYCLES,  // from `begin` until the worker's clock arrived
+    SAMPLE_CYCLES,         // from `begin` until the last value arrived
+    SAMPLE_HEAD_WORDS,
 };
-static_assert(sizeof(SampleRow) % 32 == 0);
+constexpr uint32_t SAMPLE_WORDS = SAMPLE_HEAD_WORDS + SAMPLE_VALUES;
+constexpr uint32_t sample_class_bytes(uint32_t words) { return (words + 3) / 4; }
+constexpr uint32_t SAMPLE_ROW_BYTES = sample_class_bytes(SAMPLE_WORDS) + SAMPLE_WORDS * sizeof(uint32_t);  // at most
+
+// A block ends when the next row may not fit, or when it has waited SAMPLE_BLOCK_CYCLES.
+struct SampleBlock {
+    uint32_t number;  // of the block in the sampler's lifetime
+    uint32_t first;   // number of its first tick, whose page is first % pages
+    uint32_t rows;
+    uint32_t bytes;      // of `data` in use
+    uint32_t worker_lo;  // the worker's clock at the first tick
+    uint32_t worker_hi;
+    uint32_t words;  // XOR of all words of its rows before the compression
+    uint32_t check;  // makes the XOR of this header zero
+    uint8_t data[SAMPLE_BLOCK_BYTES - 32];
+};
+static_assert(sizeof(SampleBlock) == SAMPLE_BLOCK_BYTES);
+constexpr uint32_t SAMPLE_BLOCK_CYCLES = 10'000'000;
 
 // A NoC address split as the hardware takes it. NoC 1 is selected by the top bit of `high`.
 struct SampleTarget {
@@ -57,7 +77,7 @@ struct SamplerControl {
     uint32_t pages;
     uint32_t ring_low;
     uint32_t ring_high;
-    uint32_t ring_rows;            // a multiple of SAMPLE_BATCH
+    uint32_t ring_blocks;
     SampleTarget worker_clock[2];  // low and high half
     uint32_t reserved[7];
     // Written by the host while the sampler runs. The sampler ends when `stop` is set, or when `alive` has not changed
@@ -66,7 +86,7 @@ struct SamplerControl {
     uint32_t alive;
     uint32_t reserved2[6];
     // Written by the sampler.
-    uint32_t rows;  // in DRAM
+    uint32_t blocks;  // in DRAM
     uint32_t done;
     uint32_t reserved3[6];
     uint32_t counts[SAMPLE_PAGES];  // values in each page
@@ -76,13 +96,14 @@ struct SamplerControl {
 static_assert(sizeof(SamplerControl) % 32 == 0);
 constexpr uint32_t SAMPLER_PATIENCE = 3'000'000'000;
 
-// The sampler's L1: the control block, one landing slot per value, and the rows that wait for DRAM. A NoC read must
-// keep the address modulo 16, so each value lands in a slot of its own at the register's offset.
+// The sampler's L1: the control block, one landing slot per value, and the blocks that wait for DRAM. A NoC read
+// must keep the address modulo 16, so each value lands in a slot of its own at the register's offset.
 constexpr uint32_t SAMPLE_SLOT_BYTES = 32;
 struct SamplerMemory {
     SamplerControl control;
     uint8_t landing[SAMPLE_VALUES + 3][SAMPLE_SLOT_BYTES];  // the last three: worker clock and select value
-    SampleRow staging[2][SAMPLE_BATCH];
+    uint32_t previous[SAMPLE_PAGES][SAMPLE_WORDS];          // of each page, rotated
+    SampleBlock staging[2];
 };
 
 }  // namespace flight_recorder

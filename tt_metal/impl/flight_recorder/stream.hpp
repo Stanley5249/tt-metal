@@ -96,24 +96,57 @@ struct EventRow {
 struct SampledRow {
     uint32_t opening;
     uint32_t chip;
+    uint32_t stretch;
     uint32_t sampler;
-    ::flight_recorder::SampleRow sample;
+    uint32_t index;  // number of the tick in the sampler's lifetime
+    uint32_t page;
+    uint32_t words[::flight_recorder::SAMPLE_WORDS];
     static constexpr std::string_view COLUMNS =
-        "opening:4 chip:4 sampler:4 index:4 page:2 worker_cycles:2 begin_lo:4 begin_hi:4 worker_lo:4 worker_hi:4 "
-        "cycles:4 check:4 value:64*4";
+        "opening:4 chip:4 stretch:4 sampler:4 index:4 page:4 begin_lo:4 begin_hi:4 worker_lo:4 worker_hi:4 "
+        "worker_cycles:4 cycles:4 value:64*4";
+};
+
+// Why the host read a part of a chip's records and samples.
+enum class ReadReason : uint32_t {
+    SHARE = 1,  // its time slot was chosen at random
+    SLOW = 2,   // a replay took longer than others of its kind
+    TAIL = 3,   // the newest records of a chip that stopped
+};
+
+// One part of a chip's time that the host chose to read, and what it got. Time that no row covers was left out on
+// purpose. Loss has counts of its own.
+struct ReadRow {
+    uint64_t begin;  // in the workers' cycles
+    uint64_t end;
+    uint32_t stretch;
+    uint32_t reason;
+    uint32_t replay;        // the slow one, or 0
+    uint32_t records;       // op records that arrived
+    uint32_t records_lost;  // chosen, but overwritten first or damaged
+    uint32_t records_left;  // of a slow replay, but more than the byte budget allowed
+    uint32_t blocks;        // the same for blocks of samples
+    uint32_t blocks_lost;
+    uint32_t blocks_left;
+    uint32_t opening;
+    uint32_t chip;
+    uint32_t reserved;
+    static constexpr std::string_view COLUMNS =
+        "begin:8 end:8 stretch:4 reason:4 replay:4 records:4 records_lost:4 records_left:4 blocks:4 blocks_lost:4 "
+        "blocks_left:4 opening:4 chip:4 reserved:4";
 };
 
 // What one chip and its reader did so far, and the chip's condition.
 struct TelemetryRow {
     uint64_t time_ns;
-    uint64_t composed;     // records the cores wrote
-    uint64_t read;         // records copied to the stream
-    uint64_t overwritten;  // chosen, but gone from the device before the host came
-    uint64_t invalid;      // failed the sequence or check test
-    uint64_t read_ns;      // host time spent in device reads
-    uint64_t busy_cycles;  // core time spent recording, summed over cores
-    uint64_t samples_read;
-    uint64_t samples_lost;  // chosen, but overwritten first or damaged
+    uint64_t composed;      // records the cores wrote
+    uint64_t read;          // records copied to the stream
+    uint64_t overwritten;   // chosen, but gone from the device before the host came
+    uint64_t invalid;       // failed the sequence or check test
+    uint64_t read_ns;       // host time spent in device reads
+    uint64_t busy_cycles;   // core time spent recording, summed over cores
+    uint64_t samples_read;  // rows
+    uint64_t blocks_read;   // of samples
+    uint64_t blocks_lost;   // chosen, but overwritten first or damaged
     uint32_t aiclk_mhz;     // the rest is the latest report of the chip's firmware, or 0
     uint32_t power_w;
     uint32_t current_a;
@@ -124,7 +157,8 @@ struct TelemetryRow {
     uint32_t chip;
     static constexpr std::string_view COLUMNS =
         "time_ns:8 composed:8 read:8 overwritten:8 invalid:8 read_ns:8 busy_cycles:8 samples_read:8 "
-        "samples_lost:8 aiclk_mhz:4 power_w:4 current_a:4 core_mv:4 asic_mc:4 throttler:4 opening:4 chip:4";
+        "blocks_read:8 blocks_lost:8 aiclk_mhz:4 power_w:4 current_a:4 core_mv:4 asic_mc:4 throttler:4 opening:4 "
+        "chip:4";
 };
 
 class StreamWriter {

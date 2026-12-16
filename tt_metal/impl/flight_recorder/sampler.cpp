@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cstddef>
 #include <cstdlib>
@@ -36,9 +37,10 @@ namespace tt::tt_metal::flight_recorder {
 using ::flight_recorder::SAMPLE_NOC_BIT;
 using ::flight_recorder::SAMPLE_PAGES;
 using ::flight_recorder::SAMPLE_VALUES;
+using ::flight_recorder::SAMPLE_WORDS;
+using ::flight_recorder::SampleBlock;
 using ::flight_recorder::SamplerControl;
 using ::flight_recorder::SamplerMemory;
-using ::flight_recorder::SampleRow;
 using ::flight_recorder::SampleTarget;
 
 namespace {
@@ -326,8 +328,7 @@ Samplers::Samplers(Recorder& recorder, MetalEnvImpl& env, Device& device, uint8_
     chip_(device.id()),
     opening_(opening),
     ring_address_(region_end - SAMPLE_RING_BYTES),
-    ring_rows_(
-        SAMPLE_RING_BYTES / sizeof(SampleRow) / ::flight_recorder::SAMPLE_BATCH * ::flight_recorder::SAMPLE_BATCH) {
+    ring_blocks_(SAMPLE_RING_BYTES / sizeof(SampleBlock)) {
     TT_FATAL(cluster_.arch() == tt::ARCH::WORMHOLE_B0, "The flight recorder samples registers only on Wormhole");
     const auto& hal = env.get_hal();
     memory_ = hal.get_dev_addr(HalProgrammableCoreType::IDLE_ETH, HalL1MemAddrType::UNRESERVED);
@@ -380,12 +381,13 @@ void Samplers::launch(Device& device, const CoreCoord& core, const ProbeGroup& p
     control->pages = static_cast<uint32_t>(pages.size());
     control->ring_low = ring.low;
     control->ring_high = ring.high;
-    control->ring_rows = ring_rows_;
+    control->ring_blocks = ring_blocks_;
     const CoreCoord worker = device.virtual_core_from_logical_core({0, 0}, CoreType::WORKER);
     control->worker_clock[0] = target(worker, CLOCK_LOW_ADDRESS);
     control->worker_clock[1] = target(worker, CLOCK_HIGH_ADDRESS);
     for (size_t page = 0; page < pages.size(); page++) {
         control->counts[page] = static_cast<uint32_t>(pages[page].probes.size());
+        sampler.counts.push_back(control->counts[page]);
         control->selects[page] = pages[page].select;
         std::ranges::transform(pages[page].probes, control->targets[page], &Probe::target);
     }
@@ -477,71 +479,200 @@ void Samplers::keep_alive() {
 
 void Samplers::poll() {
     for (Sampler& sampler : samplers_) {
-        uint32_t rows = 0;
+        uint32_t blocks = 0;
         cluster_.read_core(
-            &rows, sizeof(rows), tt_cxy_pair(chip_, sampler.virtual_core), memory_ + offsetof(SamplerControl, rows));
-        sampler.written += static_cast<int32_t>(rows - static_cast<uint32_t>(sampler.written));
+            &blocks,
+            sizeof(blocks),
+            tt_cxy_pair(chip_, sampler.virtual_core),
+            memory_ + offsetof(SamplerControl, blocks));
+        sampler.written += static_cast<int32_t>(blocks - static_cast<uint32_t>(sampler.written));
     }
 }
 
-void Samplers::skip() {
+void Samplers::open_segment() {
     for (Sampler& sampler : samplers_) {
-        sampler.next = sampler.written;
+        sampler.cursor.open(sampler.written);
     }
 }
 
-void Samplers::keep_latest(double part) {
-    const auto rows = static_cast<uint64_t>(ring_rows_ * part);
-    for (Sampler& sampler : samplers_) {
-        sampler.next = std::max(sampler.next, sampler.written - std::min(sampler.written, rows));
-    }
-}
-
-Samplers::Piece Samplers::next(uint32_t bytes) const {
+std::vector<Samplers::Range> Samplers::newest(double part, uint32_t& lost) {
+    std::vector<Range> ranges;
+    const auto most = static_cast<uint64_t>(ring_blocks_ * part);
     for (size_t i = 0; i < samplers_.size(); i++) {
-        const Sampler& sampler = samplers_[i];
-        if (sampler.next != sampler.written) {
-            const uint64_t row = sampler.next % ring_rows_;
-            return {
-                .bank = sampler.bank,
-                .address = ring_address_ + row * sizeof(SampleRow),
-                .rows = static_cast<uint32_t>(
-                    std::min({sampler.written - sampler.next, ring_rows_ - row, uint64_t{bytes / sizeof(SampleRow)}})),
-                .sampler = i};
+        Sampler& sampler = samplers_[i];
+        const uint64_t begin = std::max(sampler.cursor.end, sampler.written - std::min(sampler.written, most));
+        if (begin != sampler.cursor.end) {
+            lost += begin - sampler.cursor.end;
+            sampler.cursor.open(begin);
         }
+        sampler.cursor.end = sampler.written;
+        ranges.push_back({i, begin, sampler.written});
     }
-    return {};
+    return ranges;
 }
 
-void Samplers::take(const Piece& piece, const std::byte* rows, TelemetryRow& telemetry) {
-    Sampler& sampler = samplers_[piece.sampler];
-    rows_.clear();
-    for (uint32_t i = 0; i < piece.rows; i++) {
-        SampledRow row{
-            .opening = opening_, .chip = static_cast<uint32_t>(chip_), .sampler = static_cast<uint32_t>(piece.sampler)};
-        std::memcpy(&row.sample, rows + i * sizeof(SampleRow), sizeof(SampleRow));
-        uint32_t check = 0;
-        std::array<uint32_t, sizeof(SampleRow) / sizeof(uint32_t)> words;
-        std::memcpy(words.data(), &row.sample, sizeof(words));
-        std::ranges::for_each(words, [&](uint32_t word) { check ^= word; });
-        // A row that the sampler has overwritten since has a later index.
-        if (check == 0 && row.sample.index == static_cast<uint32_t>(sampler.next + i)) {
-            rows_.push_back(row);
-        } else {
-            telemetry.samples_lost++;
+std::vector<Samplers::Range> Samplers::between(uint64_t begin, uint64_t end, uint32_t& lost) {
+    std::vector<Range> ranges;
+    for (size_t i = 0; i < samplers_.size(); i++) {
+        Sampler& sampler = samplers_[i];
+        if (sampler.written == 0) {
+            continue;
+        }
+        // The last block that starts before a moment, or the oldest one that the ring will still hold in a while.
+        const uint64_t oldest = sampler.written - std::min<uint64_t>(sampler.written, ring_blocks_ * 9 / 10);
+        const auto last_before = [&](uint64_t moment) {
+            uint64_t low = oldest;
+            uint64_t high = sampler.written;
+            while (high - low > 1) {
+                const uint64_t middle = low + (high - low) / 2;
+                (start_of(i, middle) <= moment ? low : high) = middle;
+            }
+            return low;
+        };
+        const uint64_t first = last_before(begin);
+        lost += first == oldest && oldest != 0 && start_of(i, first) > begin;  // at least one
+        for (const auto& [from, to] : sampler.cursor.claim(first, last_before(end) + 1)) {
+            ranges.push_back({i, from, to});
         }
     }
-    telemetry.samples_read += rows_.size();
+    return ranges;
+}
+
+uint64_t Samplers::start_of(size_t sampler, uint64_t block) const {
+    std::array<uint32_t, offsetof(SampleBlock, data) / sizeof(uint32_t)> words{};
+    const Place at = place(sampler, block);
+    cluster_.read_dram_vec(words.data(), sizeof(words), chip_, at.bank, at.address);
+    constexpr size_t LOW = offsetof(SampleBlock, worker_lo) / sizeof(uint32_t);
+    return words[0] == static_cast<uint32_t>(block) ? uint64_t{words[LOW + 1]} << 32 | words[LOW] : 0;
+}
+
+Samplers::Place Samplers::place(size_t sampler, uint64_t block) const {
+    const uint64_t slot = block % ring_blocks_;
+    return {samplers_[sampler].bank, ring_address_ + slot * sizeof(SampleBlock), ring_blocks_ - slot};
+}
+
+namespace {
+
+// Undoes RowWriter of kernels/sampler.cpp for one row of `count` words. `previous` holds the rotated words of the
+// page's row before. Returns the end of the row, or null when it would pass `end`.
+const uint8_t* decode_row(
+    const uint8_t* data, const uint8_t* end, uint32_t count, uint32_t* previous, uint32_t* words, uint32_t& check) {
+    const uint8_t* const classes = data;
+    data += ::flight_recorder::sample_class_bytes(count);
+    for (uint32_t i = 0; i < count; i++) {
+        const uint32_t bytes = std::array{0, 1, 2, 4}[(classes[i / 4] >> (i % 4 * 2)) & 3];
+        if (data + bytes > end) {
+            return nullptr;
+        }
+        uint32_t code = 0;
+        std::memcpy(&code, data, bytes);  // both sides are little-endian
+        data += bytes;
+        previous[i] += code >> 1 ^ (0 - (code & 1));
+        words[i] = std::rotr(previous[i], 1);
+        check ^= words[i];
+    }
+    return data;
+}
+
+}  // namespace
+
+uint32_t Samplers::take(size_t sampler, uint64_t first, std::span<const std::byte> blocks, uint32_t stretch) {
+    const std::vector<uint32_t>& counts = samplers_[sampler].counts;
+    const auto pages = static_cast<uint32_t>(counts.size());
+    uint32_t intact = 0;
+    rows_.clear();
+    for (size_t i = 0; i < blocks.size() / sizeof(SampleBlock); i++) {
+        const auto* data = reinterpret_cast<const uint8_t*>(blocks.data()) + i * sizeof(SampleBlock);
+        SampleBlock header;
+        constexpr size_t HEADER_BYTES = offsetof(SampleBlock, data);
+        std::memcpy(static_cast<void*>(&header), data, HEADER_BYTES);
+        std::array<uint32_t, HEADER_BYTES / sizeof(uint32_t)> words;
+        std::memcpy(words.data(), data, HEADER_BYTES);
+        uint32_t check = 0;
+        std::ranges::for_each(words, [&](uint32_t word) { check ^= word; });
+        // A block that the sampler has overwritten since has a later number.
+        if (check != 0 || header.number != static_cast<uint32_t>(first + i) || header.bytes > sizeof(header.data)) {
+            continue;
+        }
+        const size_t rows_before = rows_.size();
+        const uint8_t* next = data + HEADER_BYTES;
+        const uint8_t* const end = next + header.bytes;
+        std::array<std::array<uint32_t, SAMPLE_WORDS>, SAMPLE_PAGES> previous{};
+        for (uint32_t row = 0; row < header.rows && next != nullptr; row++) {
+            const uint32_t page = (header.first + row) % pages;
+            SampledRow& out = rows_.emplace_back(SampledRow{
+                .opening = opening_,
+                .chip = static_cast<uint32_t>(chip_),
+                .stretch = stretch,
+                .sampler = static_cast<uint32_t>(sampler),
+                .index = header.first + row,
+                .page = page});
+            next = decode_row(
+                next,
+                end,
+                ::flight_recorder::SAMPLE_HEAD_WORDS + counts[page],
+                previous[page].data(),
+                out.words,
+                check);
+        }
+        if (next == end && check == header.words) {
+            intact++;
+        } else {
+            rows_.resize(rows_before);
+        }
+    }
+    rows_taken_ += rows_.size();
     recorder_.samples.append(std::span<const SampledRow>(rows_));
-    sampler.next += piece.rows;
+    return intact;
 }
 
 uint64_t Samplers::written_bytes() const {
-    uint64_t rows = 0;
+    uint64_t blocks = 0;
     for (const Sampler& sampler : samplers_) {
-        rows += sampler.written;
+        blocks += sampler.written;
     }
-    return rows * sizeof(SampleRow);
+    return blocks * sizeof(SampleBlock);
+}
+
+void Cursor::keep(Range range) {
+    if (range.first == range.second) {
+        return;
+    }
+    if (earlier.size() == MOST) {
+        earlier.pop_front();
+    }
+    earlier.push_back(range);
+}
+
+void Cursor::open(uint64_t at) {
+    keep({begin, end});
+    begin = end = at;
+}
+
+std::vector<Cursor::Range> Cursor::claim(uint64_t from, uint64_t to) {
+    std::vector<Range> parts;
+    if (from < to) {
+        parts.emplace_back(from, to);
+    }
+    const auto take_out = [&](const Range& read) {
+        std::vector<Range> rest;
+        for (const auto& [low, high] : parts) {
+            if (const uint64_t left = std::min(high, read.first); low < left) {
+                rest.emplace_back(low, left);
+            }
+            if (const uint64_t right = std::max(low, read.second); right < high) {
+                rest.emplace_back(right, high);
+            }
+        }
+        parts = std::move(rest);
+    };
+    take_out({begin, end});
+    std::ranges::for_each(earlier, take_out);
+    std::ranges::for_each(parts, [&](const Range& part) { keep(part); });
+    if (to > end) {
+        open(to);
+    }
+    return parts;
 }
 
 }  // namespace tt::tt_metal::flight_recorder

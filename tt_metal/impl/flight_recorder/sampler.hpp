@@ -18,9 +18,12 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <tt-metalium/core_coord.hpp>
@@ -37,7 +40,23 @@ class Cluster;
 namespace tt::tt_metal::flight_recorder {
 
 // The part of each DRAM bank's profiler region that holds one sampler's ring.
-constexpr uint64_t SAMPLE_RING_BYTES = 8 << 20;
+constexpr uint64_t SAMPLE_RING_BYTES = 2 << 20;
+
+// Which numbers of a ring the host has read: those of the current segment [begin, end), and the latest earlier ones.
+struct Cursor {
+    using Range = std::pair<uint64_t, uint64_t>;
+    static constexpr size_t MOST = 256;  // many more than a ring holds
+    uint64_t begin = 0;
+    uint64_t end = 0;
+    std::deque<Range> earlier;
+
+    void open(uint64_t at);
+    // Marks [from, to) as read and returns its parts that were not, in order.
+    std::vector<Range> claim(uint64_t from, uint64_t to);
+
+private:
+    void keep(Range range);
+};
 
 // Whether any register is to be sampled, and whether those of one kind are.
 bool is_sampling();
@@ -75,24 +94,33 @@ public:
 
     // Tells the kernels that this process lives.
     void keep_alive();
-    // Reads how many rows each sampler has written.
+    // Reads how many blocks each sampler has written.
     void poll();
-    // Forgets the rows written so far, so the next read begins here.
-    void skip();
-    // Forgets all but the latest part of what the rings can hold, when reading takes so long that the samplers would
-    // overwrite the rest.
-    void keep_latest(double part);
+    // Begins a segment after the blocks written so far.
+    void open_segment();
 
-    // The next rows to copy, at most `bytes`. Empty when there are none.
-    struct Piece {
+    // Blocks of one sampler.
+    struct Range {
+        size_t sampler;
+        uint64_t begin;
+        uint64_t end;
+    };
+    // What the samplers wrote since the last call, at most `part` of their rings, because they overwrite the rest while
+    // the host reads. Adds what it leaves out to `lost`.
+    std::vector<Range> newest(double part, uint32_t& lost);
+    // The blocks between two moments of the workers' clock that were not read yet.
+    std::vector<Range> between(uint64_t begin, uint64_t end, uint32_t& lost);
+
+    // Where a block lies in DRAM.
+    struct Place {
         uint32_t bank;
         uint64_t address;
-        uint32_t rows;
-        size_t sampler;
+        uint64_t blocks;  // that follow without a wrap
     };
-    Piece next(uint32_t bytes) const;
-    // Writes copied rows to the stream.
-    void take(const Piece& piece, const std::byte* rows, TelemetryRow& telemetry);
+    Place place(size_t sampler, uint64_t block) const;
+    // Decodes copied blocks from number `first` on into rows of the stream. Returns how many were intact.
+    uint32_t take(size_t sampler, uint64_t first, std::span<const std::byte> blocks, uint32_t stretch);
+    uint64_t rows_taken() const { return rows_taken_; }
 
     uint64_t written_bytes() const;
 
@@ -102,9 +130,12 @@ private:
         CoreCoord virtual_core;
         std::unique_ptr<Program> program;
         uint32_t bank = 0;
+        std::vector<uint32_t> counts;  // values in each page
         uint64_t written = 0;
-        uint64_t next = 0;
+        Cursor cursor;
     };
+
+    uint64_t start_of(size_t sampler, uint64_t block) const;  // in the workers' cycles, or 0 when it is gone
 
     std::vector<ProbeGroup> groups(Device& device) const;
     void launch(Device& device, const CoreCoord& core, const ProbeGroup& pages, uint32_t period);
@@ -116,10 +147,11 @@ private:
     const uint8_t opening_;
     uint64_t memory_ = 0;        // SamplerMemory in each core's L1
     uint64_t ring_address_ = 0;  // in each bank
-    uint32_t ring_rows_ = 0;
+    uint32_t ring_blocks_ = 0;
     uint32_t alive_ = 1;
     std::vector<Sampler> samplers_;
     std::vector<SampledRow> rows_;
+    uint64_t rows_taken_ = 0;
 };
 
 }  // namespace tt::tt_metal::flight_recorder

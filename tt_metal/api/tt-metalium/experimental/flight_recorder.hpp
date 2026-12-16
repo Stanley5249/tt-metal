@@ -49,8 +49,9 @@ ProgramNumber number_program(const Program& program);
 uint32_t tensix_cores(const Program& program);
 
 // Records that the next trace or command list replay was sent, as "trace.submit" with the number that every core
-// gives the replay's records. Numbers restart when devices open.
-void replay_submitted();
+// gives the replay's records. Numbers restart when devices open. `buffer` is the address of what the replay sends, so
+// replays with the same one run the same programs.
+void replay_submitted(uint64_t buffer);
 
 // Records a span from construction to destruction.
 class Scope {
