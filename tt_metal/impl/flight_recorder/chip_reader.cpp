@@ -199,12 +199,12 @@ void ChipReader::run() {
         finish_replays(closing);
         if (reading) {
             // What the link cannot carry before the cores overwrite it would also cost the next slots their time.
-            read_records(static_cast<uint64_t>(ring_records_ * 0.9 / (1 + demand_ / link_rate())), false);
+            read_records(static_cast<uint64_t>(ring_records_ * 0.9 / (1 + demand_ / link_rate())));
         }
         if (closing || (!quiet && now - active_ns > QUIET_NS && telemetry_.composed != 0)) {
             // What ran last explains a hang best, and an idle chip has time to send it.
             const double bytes = link_rate() * (closing ? FINAL_READ_NS : QUIET_READ_NS);
-            read_records(std::min<uint64_t>(bytes / record_bytes_ / cores_.size(), ring_records_), true);
+            read_records(std::min<uint64_t>(bytes / record_bytes_ / cores_.size(), ring_records_));
             quiet = true;
             report_stall();
         }
@@ -218,8 +218,11 @@ void ChipReader::run() {
                 core.next = core.pushed;
             }
         }
-        write_telemetry();
-        recorder_.turn_pages(now);
+        telemetry_.time_ns = now;
+        recorder_.telemetry.append(telemetry_);
+        for (StreamWriter* stream : recorder_.streams) {
+            stream->turn_page(now);
+        }
     }
 }
 
@@ -357,33 +360,26 @@ void ChipReader::copy_from_dram(void* target, uint32_t bytes, uint32_t bank, uin
     telemetry_.read_ns += elapsed;
 }
 
-void ChipReader::read_records(uint64_t limit, bool newest) {
-    const auto is_cut = [&](const Core& core) { return core.pushed - core.next > limit; };
-    const bool has_cut = std::ranges::any_of(cores_, is_cut);
-    if (has_cut && newest) {
+void ChipReader::read_records(uint64_t limit) {
+    const auto begin = [&](const Core& core) { return std::max(core.next, core.pushed - std::min(core.pushed, limit)); };
+    if (std::ranges::any_of(cores_, [&](const Core& core) { return begin(core) != core.next; })) {
         stretch_++;
         stretch_begin_ = 0;
         for (const Core& core : cores_) {
-            if (is_cut(core)) {
+            if (begin(core) != core.next) {
                 OpRecord first;
-                const uint64_t slot = (core.pushed - limit) % ring_records_;
+                const uint64_t slot = begin(core) % ring_records_;
                 copy_from_dram(&first, sizeof(first), core.bank, core.address + slot * record_bytes_);
                 stretch_begin_ = std::max(stretch_begin_, join(first.start_hi, first.start_lo));
             }
         }
     }
     for (Core& core : cores_) {
-        const uint64_t count = std::min(core.pushed - core.next, limit);
-        const uint64_t begin = newest ? core.pushed - count : core.next;
-        read_records(core, begin, begin + count);
+        read_records(core, begin(core), core.pushed);
         core.next = core.pushed;
         if (now_ns() - clock_read_ns_ > CLOCK_NS) {
             sample_clock();
         }
-    }
-    if (has_cut && !newest) {
-        stretch_++;
-        stretch_begin_ = sample_clock();
     }
 }
 
@@ -491,11 +487,6 @@ void ChipReader::report_stall() {
         experimental::flight_recorder::instant(
             "chip.stalled", {static_cast<uint64_t>(chip_), program, hung.cores}, hung.where);
     }
-}
-
-void ChipReader::write_telemetry() {
-    telemetry_.time_ns = now_ns();
-    recorder_.telemetry.append(telemetry_);
 }
 
 }  // namespace tt::tt_metal::flight_recorder

@@ -61,7 +61,7 @@ Recorder* Recorder::get() {
             std::filesystem::path(std::getenv("TT_METAL_FLIGHT_RECORDER")) / fmt::format("{}", getpid());
         std::filesystem::create_directories(directory);
         auto* created = new Recorder(directory, env_number("TT_METAL_FLIGHT_RECORDER_BUFFER_MB", 64) << 20);
-        std::atexit([] { get()->close(); });
+        std::atexit([] { std::ranges::for_each(get()->streams, &StreamWriter::close); });
         return created;
     }();
     return recorder;
@@ -83,27 +83,6 @@ Recorder::Recorder(const std::filesystem::path& directory, size_t buffer_bytes) 
     captures(directory / "captures", EVENT_FILE, EVENT_FILES),
     telemetry(directory / "telemetry", SMALL_FILE, 8) {
     TT_FATAL(definitions_ >= 0, "The flight recorder cannot write to {}", directory.string());
-}
-
-void Recorder::turn_pages(uint64_t now_ns) {
-    for (StreamWriter* stream :
-         {&records,
-          static_cast<StreamWriter*>(&replays),
-          static_cast<StreamWriter*>(&clocks),
-          static_cast<StreamWriter*>(&events),
-          static_cast<StreamWriter*>(&captures),
-          static_cast<StreamWriter*>(&telemetry)}) {
-        stream->turn_page(now_ns);
-    }
-}
-
-void Recorder::close() {
-    records.close();
-    replays.close();
-    clocks.close();
-    events.close();
-    captures.close();
-    telemetry.close();
 }
 
 uint32_t Recorder::string(std::string_view text) {

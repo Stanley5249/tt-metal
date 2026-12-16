@@ -39,10 +39,16 @@ std::string describe(const std::vector<Tensor>& tensors) {
 }  // namespace
 
 void define_op(
-    uint64_t number, const OpDescription& op, const tt::tt_metal::Program& program, distributed::MeshDevice& device) {
-    auto attributes = nlohmann::json::object();
-    for (const auto& [name, value] : op.attributes) {
-        attributes[name] = value.substr(0, MAX_ATTRIBUTE);
+    uint64_t number,
+    std::string_view name,
+    const std::map<std::string, std::string>& attributes,
+    const std::vector<Tensor>& inputs,
+    const std::vector<Tensor>& outputs,
+    const tt::tt_metal::Program& program,
+    distributed::MeshDevice& device) {
+    auto texts = nlohmann::json::object();
+    for (const auto& [key, value] : attributes) {
+        texts[key] = value.substr(0, MAX_ATTRIBUTE);
     }
     std::set<std::pair<std::string, std::string>> kernels;
     for (const auto& kernel : tt::tt_metal::experimental::collect_kernel_meta(program, device)) {
@@ -54,11 +60,11 @@ void define_op(
     const nlohmann::json line{
         {"kind", "op"},
         {"program", number},
-        {"name", op.name},
+        {"name", name},
         {"cores", metal::tensix_cores(program)},
-        {"attributes", attributes},
-        {"inputs", describe(op.inputs)},
-        {"outputs", describe(op.outputs)},
+        {"attributes", texts},
+        {"inputs", describe(inputs)},
+        {"outputs", describe(outputs)},
         {"kernels", kernels}};
     metal::define(line.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
 }

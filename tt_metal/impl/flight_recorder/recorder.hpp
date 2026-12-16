@@ -7,6 +7,7 @@
 // What the rest of tt-metal calls, and the process-wide state behind it. Events go through
 // tt-metalium/experimental/flight_recorder.hpp.
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
@@ -62,8 +63,6 @@ public:
     void define(std::string_view line);
     // Whether this is the first call for a program.
     bool is_new(uint64_t program);
-    void turn_pages(uint64_t now_ns);
-    void close();
 
     // Bytes that each chip may be read per second, and after how many bytes that rate halves (0: never), so that a
     // run of any length fits on a disk.
@@ -94,6 +93,7 @@ public:
     Stream<EventRow> events;
     Stream<EventRow> captures;  // the events around the capture of a trace
     Stream<TelemetryRow> telemetry;
+    const std::array<StreamWriter*, 6> streams{&records, &replays, &clocks, &events, &captures, &telemetry};
 };
 
 }  // namespace flight_recorder

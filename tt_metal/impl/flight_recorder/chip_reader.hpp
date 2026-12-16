@@ -63,15 +63,14 @@ private:
     std::vector<::flight_recorder::Progress> read_table(uint32_t row, uint32_t rows);
     // Writes a row for every replay that has ended.
     void finish_replays(bool closing);
-    // Reads up to `limit` records of each core, the oldest or the newest of those not handled yet.
-    void read_records(uint64_t limit, bool newest);
+    // Reads the newest records of each core that are not handled yet, at most `limit`.
+    void read_records(uint64_t limit);
     void read_records(Core& core, uint64_t begin, uint64_t end);
     void copy_from_dram(void* target, uint32_t bytes, uint32_t bank, uint64_t address);
     void update_level(uint64_t elapsed_ns);
     // Bytes per ns that record copies get through the link to this chip.
     double link_rate() const;
     void report_stall();
-    void write_telemetry();
 
     Recorder& recorder_;
     const Cluster& cluster_;

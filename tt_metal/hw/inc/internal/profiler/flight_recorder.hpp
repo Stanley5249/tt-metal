@@ -13,6 +13,8 @@
 //
 // Included at the end of kernel_profiler.hpp, where it replaces the no-op hooks.
 
+#include <string_view>
+
 #include "api/debug/waypoint.h"
 #include "hostdev/flight_recorder.h"
 
@@ -71,32 +73,18 @@ struct KernelScope {
 };
 
 // Waypoints already enclose every blocking wait of the dataflow API: the name ends in W before the wait and in D after
-// it. The other letters say what it waits for.
-constexpr bool is_waypoint(const char* name, const char* wait, char end) {
-    for (; *wait != 0; name++, wait++) {
-        if (*name != *wait) {
-            return false;
-        }
-    }
-    return name[0] == end && name[1] == 0;
-}
-constexpr bool is_buffer(const char* name, char end) {
-    return is_waypoint(name, "CRB", end) || is_waypoint(name, "CWF", end);
-}
-constexpr bool is_semaphore(const char* name, char end) {
-    return is_waypoint(name, "NS", end) || is_waypoint(name, "NSM", end);
+// it. The letters before that say what it waits for.
+constexpr bool is_wait(std::string_view name, std::string_view a, std::string_view b) {
+    const std::string_view wait = name.substr(0, name.size() - 1);
+    return (wait == a || wait == b) && (name.back() == 'W' || name.back() == 'D');
 }
 
-template <bool buffer_begins, bool buffer_ends, bool semaphore_begins, bool semaphore_ends>
+template <bool is_buffer, bool is_semaphore, bool begins>
 inline __attribute__((always_inline)) void waypoint() {
-    if constexpr (buffer_begins) {
-        buffer_wait -= clock_low();
-    } else if constexpr (buffer_ends) {
-        buffer_wait += clock_low();
-    } else if constexpr (semaphore_begins) {
-        semaphore_wait -= clock_low();
-    } else if constexpr (semaphore_ends) {
-        semaphore_wait += clock_low();
+    if constexpr (is_buffer) {
+        buffer_wait += begins ? -clock_low() : clock_low();
+    } else if constexpr (is_semaphore) {
+        semaphore_wait += begins ? -clock_low() : clock_low();
     }
 }
 
@@ -105,12 +93,11 @@ inline __attribute__((always_inline)) void waypoint() {
 
 #if !defined(WATCHER_ENABLED)
 #undef WAYPOINT
-#define WAYPOINT(name)                            \
-    flight_recorder::waypoint<                    \
-        flight_recorder::is_buffer(name, 'W'),    \
-        flight_recorder::is_buffer(name, 'D'),    \
-        flight_recorder::is_semaphore(name, 'W'), \
-        flight_recorder::is_semaphore(name, 'D')>()
+#define WAYPOINT(name)                               \
+    flight_recorder::waypoint<                       \
+        flight_recorder::is_wait(name, "CRB", "CWF"), \
+        flight_recorder::is_wait(name, "NS", "NSM"),  \
+        std::string_view(name).back() == 'W'>()
 #endif
 
 #endif

@@ -37,7 +37,7 @@ struct StreamHeader {
 static_assert(std::atomic<uint64_t>::is_always_lock_free);
 
 // Each row names its columns as "name:bytes" or "name:count*bytes", all unsigned, in the order of its fields. They go
-// into the file, so a reader has no copy of these structs.
+// into the file, so a reader has no copy of these structs. It must check that they add up to row_bytes.
 
 // One op on one core, as the core wrote it. The host adds where it came from.
 #define FLIGHT_RECORDER_RECORD_COLUMNS                                                                          \
@@ -106,30 +106,6 @@ struct TelemetryRow {
         "time_ns:8 composed:8 read:8 overwritten:8 invalid:8 read_ns:8 busy_cycles:8 opening:4 chip:4";
 };
 
-// The bytes that a list of columns takes.
-consteval size_t row_bytes(std::string_view columns) {
-    size_t total = 0;
-    size_t count = 1;
-    size_t number = 0;
-    bool in_size = false;
-    for (const char c : columns) {
-        if (c == ':') {
-            in_size = true;
-        } else if (c == '*') {
-            count = number;
-            number = 0;
-        } else if (c == ' ') {
-            total += count * number;
-            count = 1;
-            number = 0;
-            in_size = false;
-        } else if (in_size) {
-            number = number * 10 + (c - '0');
-        }
-    }
-    return total + count * number;
-}
-
 class StreamWriter {
 public:
     // Creates files that hold `file_bytes` each. Keeps the newest `kept_files`.
@@ -166,7 +142,6 @@ private:
 template <typename Row>
 class Stream : public StreamWriter {
 public:
-    static_assert(row_bytes(Row::COLUMNS) == sizeof(Row));
     Stream(const std::filesystem::path& path, size_t file_bytes, uint32_t kept_files) :
         StreamWriter(path, sizeof(Row), Row::COLUMNS, file_bytes, kept_files) {}
     void append(std::span<const Row> rows) { StreamWriter::append(std::as_bytes(rows)); }
