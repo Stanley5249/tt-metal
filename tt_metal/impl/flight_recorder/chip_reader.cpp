@@ -13,8 +13,6 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
-#include <map>
-#include <string>
 
 #include <fmt/format.h>
 #include <tt-logger/tt-logger.hpp>
@@ -39,8 +37,7 @@ namespace {
 constexpr uint64_t CLOCK_NS = 5'000'000;
 constexpr uint64_t SLOT_NS = 50'000'000;
 constexpr uint64_t QUIET_NS = 2'000'000'000;
-constexpr double QUIET_READ_NS = 1e9;
-constexpr double FINAL_READ_NS = 5e9;
+constexpr uint64_t TAIL_RECORDS = 2048;  // of each core; the tails of all chips must fit in the record stream's files
 constexpr double UNKNOWN_LINK_RATE = 0.01;  // bytes per ns, as through Ethernet
 constexpr double LINK_SHARE = 2.0 / 3;      // leave time for polls, clock readings and a faster workload
 
@@ -203,8 +200,7 @@ void ChipReader::run() {
         }
         if (closing || (!quiet && now - active_ns > QUIET_NS && telemetry_.composed != 0)) {
             // What ran last explains a hang best, and an idle chip has time to send it.
-            const double bytes = link_rate() * (closing ? FINAL_READ_NS : QUIET_READ_NS);
-            read_records(std::min<uint64_t>(bytes / record_bytes_ / cores_.size(), ring_records_));
+            read_records(std::min<uint64_t>(TAIL_RECORDS, ring_records_));
             quiet = true;
             report_stall();
         }
@@ -452,13 +448,8 @@ void ChipReader::read_records(Core& core, uint64_t begin, uint64_t end) {
     recorder_.records.append(std::span(out, rows_.data() + rows_.size()));
 }
 
-// Names the ops that started and did not finish, and the RISCs that still run them on each core.
+// Writes which cores still run an op, and which of their RISCs have not returned.
 void ChipReader::report_stall() {
-    struct Hung {
-        uint64_t cores = 0;
-        std::string where;
-    };
-    std::map<uint32_t, Hung> programs;
     for (const Core& core : cores_) {
         const auto read = [&](auto& target, uint64_t address) {
             cluster_.read_core(&target, sizeof(target), tt_cxy_pair(chip_, core.virtual_core), address);
@@ -470,22 +461,12 @@ void ChipReader::report_stall() {
         }
         std::array<uint8_t, 4> others{};  // all but BRISC, which waits for them
         read(others, subordinates_address_);
-        std::string riscs;
+        uint64_t running = 0;
         for (size_t risc = 0; risc < others.size(); risc++) {
-            if (others[risc] != dev_msgs::RUN_SYNC_MSG_DONE) {
-                riscs += "N012"[risc];
-            }
+            running |= uint64_t{others[risc] != dev_msgs::RUN_SYNC_MSG_DONE} << risc;
         }
-        Hung& hung = programs[program];
-        hung.cores++;
-        hung.where += fmt::format(
-            "{}{},{}:{}", hung.where.empty() ? "" : " ", core.logical.x, core.logical.y, riscs.empty() ? "B" : riscs);
-    }
-    for (const auto& [program, hung] : programs) {
-        log_warning(
-            tt::LogMetal, "Flight recorder: chip {} still runs program {} on {} cores", chip_, program, hung.cores);
         experimental::flight_recorder::instant(
-            "chip.stalled", {static_cast<uint64_t>(chip_), program, hung.cores}, hung.where);
+            "chip.stalled", {static_cast<uint64_t>(chip_), program, core.logical.x << 8 | core.logical.y, running});
     }
 }
 
