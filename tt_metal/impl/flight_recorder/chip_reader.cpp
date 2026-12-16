@@ -213,6 +213,7 @@ void ChipReader::run() {
         if (reading && !(was_reading && now_ns() / SLOT_NS == slot)) {
             poll();
             stretch_++;
+            stretch_begin_ = sample_clock();
             for (Core& core : cores_) {
                 core.next = core.pushed;
             }
@@ -222,7 +223,7 @@ void ChipReader::run() {
     }
 }
 
-void ChipReader::sample_clock() {
+uint64_t ChipReader::sample_clock() {
     const tt_cxy_pair target(chip_, cores_.front().virtual_core);
     const auto read = [&](uint64_t address) {
         uint32_t value = 0;
@@ -241,6 +242,7 @@ void ChipReader::sample_clock() {
     row.cycles = join(high, low);
     recorder_.clocks.append(row);
     clock_read_ns_ = row.after_ns;
+    return row.cycles;
 }
 
 std::vector<Progress> ChipReader::read_table(uint32_t row, uint32_t rows) {
@@ -356,8 +358,20 @@ void ChipReader::copy_from_dram(void* target, uint32_t bytes, uint32_t bank, uin
 }
 
 void ChipReader::read_records(uint64_t limit, bool newest) {
-    const bool is_cut = std::ranges::any_of(cores_, [&](const Core& core) { return core.pushed - core.next > limit; });
-    stretch_ += is_cut && newest ? 1 : 0;
+    const auto is_cut = [&](const Core& core) { return core.pushed - core.next > limit; };
+    const bool has_cut = std::ranges::any_of(cores_, is_cut);
+    if (has_cut && newest) {
+        stretch_++;
+        stretch_begin_ = 0;
+        for (const Core& core : cores_) {
+            if (is_cut(core)) {
+                OpRecord first;
+                const uint64_t slot = (core.pushed - limit) % ring_records_;
+                copy_from_dram(&first, sizeof(first), core.bank, core.address + slot * record_bytes_);
+                stretch_begin_ = std::max(stretch_begin_, join(first.start_hi, first.start_lo));
+            }
+        }
+    }
     for (Core& core : cores_) {
         const uint64_t count = std::min(core.pushed - core.next, limit);
         const uint64_t begin = newest ? core.pushed - count : core.next;
@@ -367,7 +381,10 @@ void ChipReader::read_records(uint64_t limit, bool newest) {
             sample_clock();
         }
     }
-    stretch_ += is_cut && !newest ? 1 : 0;
+    if (has_cut && !newest) {
+        stretch_++;
+        stretch_begin_ = sample_clock();
+    }
 }
 
 void ChipReader::read_records(Core& core, uint64_t begin, uint64_t end) {
@@ -428,6 +445,9 @@ void ChipReader::read_records(Core& core, uint64_t begin, uint64_t end) {
         // Records are in order, so counting back from the newest replay restores the number's high bits.
         replay -= static_cast<uint16_t>(replay - row.record.replay);
         row.replay = replay;
+        if (join(row.record.start_hi, row.record.start_lo) < stretch_begin_) {
+            break;
+        }
         out -= row_bytes;
         std::memcpy(out, &row, sizeof(row));
         std::memcpy(out + sizeof(row), record(index) + sizeof(OpRecord), record_bytes_ - sizeof(OpRecord));

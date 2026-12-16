@@ -58,7 +58,7 @@ private:
 
     void enable_cores(Device& device, uint64_t region, uint64_t region_bytes);
     void run();
-    void sample_clock();
+    uint64_t sample_clock();  // returns the chip's cycles
     void poll();
     std::vector<::flight_recorder::Progress> read_table(uint32_t row, uint32_t rows);
     // Writes a row for every replay that has ended.
@@ -85,6 +85,9 @@ private:
     std::vector<Core> cores_;
 
     uint32_t stretch_ = 0;
+    // Ops that started earlier are left out of the stretch. A core with little work sends records late and its ring
+    // reaches far back, so without this the stretch would begin with a few old ops and a long gap.
+    uint64_t stretch_begin_ = 0;
     uint32_t level_ = 0;        // one slot in 2^level_ is read
     uint32_t next_replay_ = 1;  // replays before this one are finished
     uint64_t seen_ = 0;         // telemetry_.composed at the last poll
