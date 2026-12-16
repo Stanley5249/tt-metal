@@ -28,7 +28,7 @@ struct OpRecord {
     uint16_t check;     // makes the XOR of the record's half-words zero
     uint32_t program;   // host_assigned_id of the launch message
     uint16_t replay;    // low bits of the trace replays this core had seen
-    uint16_t start_hi;  // when the go message arrived, 48 bits
+    uint16_t start_hi;  // when the go message arrived and the kernels were loaded, 48 bits
     uint32_t start_lo;
     uint16_t cycles;  // until all kernels of this core were done and the dispatcher had been told
     uint16_t flags;   // bits 0-4 enabled RISCs, 5-9 time_shift, 10-14 noc_shift
@@ -85,7 +85,8 @@ struct Control {
     uint32_t table_address;  // this core's entry in the first row of the progress table, in bank 0
     uint32_t table_stride;   // bytes of a row
     // Written by the device.
-    uint32_t running;  // program of the op that runs now, or 0
+    uint32_t running;  // program of the op that the core loads or runs, or 0
+    uint32_t go;       // when the dispatcher let it run, and 0 before
 };
 
 // Follows Control, at profiler_msg_t::buffer.

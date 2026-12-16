@@ -34,7 +34,7 @@ namespace {
 
 constexpr size_t SMALL_FILE = 64 << 10;
 constexpr size_t EVENT_FILE = 2 << 20;
-constexpr uint32_t EVENT_FILES = 4;  // for each of the two event streams
+constexpr uint32_t EVENT_FILES = 4;      // for each of the two event streams
 constexpr size_t RECORD_FILE = 8 << 20;  // readers make one Parquet file of each
 // Request ids and other texts that never repeat must not grow the process, so the table starts over at this size. A
 // text that returns later gets a second number, which readers resolve like any other.

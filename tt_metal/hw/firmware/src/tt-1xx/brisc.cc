@@ -685,6 +685,7 @@ int main() {
                     }
                     start_ncrisc_kernel_run(enables);
                     wait_for_go_message();
+                    FLIGHT_RECORDER_GO();
                 }
                 WAYPOINT("D");
 

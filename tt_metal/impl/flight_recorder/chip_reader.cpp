@@ -357,7 +357,9 @@ void ChipReader::copy_from_dram(void* target, uint32_t bytes, uint32_t bank, uin
 }
 
 void ChipReader::read_records(uint64_t limit) {
-    const auto begin = [&](const Core& core) { return std::max(core.next, core.pushed - std::min(core.pushed, limit)); };
+    const auto begin = [&](const Core& core) {
+        return std::max(core.next, core.pushed - std::min(core.pushed, limit));
+    };
     if (std::ranges::any_of(cores_, [&](const Core& core) { return begin(core) != core.next; })) {
         stretch_++;
         stretch_begin_ = 0;
@@ -454,10 +456,10 @@ void ChipReader::report_stall() {
         const auto read = [&](auto& target, uint64_t address) {
             cluster_.read_core(&target, sizeof(target), tt_cxy_pair(chip_, core.virtual_core), address);
         };
-        uint32_t program = 0;
-        read(program, control_address_ + offsetof(Control, running));
-        if (program == 0) {
-            continue;
+        std::array<uint32_t, 2> op{};  // Control::running and Control::go
+        read(op, control_address_ + offsetof(Control, running));
+        if (op[0] == 0 || op[1] == 0) {
+            continue;  // idle, or it has loaded an op that waits for the one that hangs
         }
         std::array<uint8_t, 4> others{};  // all but BRISC, which waits for them
         read(others, subordinates_address_);
@@ -466,7 +468,7 @@ void ChipReader::report_stall() {
             running |= uint64_t{others[risc] != dev_msgs::RUN_SYNC_MSG_DONE} << risc;
         }
         experimental::flight_recorder::instant(
-            "chip.stalled", {static_cast<uint64_t>(chip_), program, core.logical.x << 8 | core.logical.y, running});
+            "chip.stalled", {static_cast<uint64_t>(chip_), op[0], core.logical.x << 8 | core.logical.y, running});
     }
 }
 

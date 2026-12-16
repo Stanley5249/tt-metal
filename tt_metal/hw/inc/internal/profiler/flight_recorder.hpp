@@ -8,8 +8,9 @@
 //
 // BRISC firmware composes a record after it has told the dispatcher that the core is done, and sends records to DRAM in
 // batches while the core waits for work. DRAM writes are posted, and the next kernel starts only after they have left
-// the core. Level 1 leaves the kernels alone, so their binaries are the same as without the recorder. At level 2 the
-// data movement kernels also time themselves and their blocking waits.
+// the core. Level 1 adds one store to the BRISC kernel, because a core loads its next op before the dispatcher lets it
+// run, and only the kernel sees that moment. At level 2 the data movement kernels also time themselves and their
+// blocking waits.
 //
 // Included at the end of kernel_profiler.hpp, where it replaces the no-op hooks.
 
@@ -63,7 +64,11 @@ struct KernelScope {
     inline __attribute__((always_inline)) KernelScope() {
         buffer_wait = 0;
         semaphore_wait = 0;
-        times.start = clock_low();
+        const uint32_t now = clock_low();
+        times.start = now;
+#if defined(COMPILE_FOR_BRISC)
+        control()->go = now;
+#endif
     }
     inline __attribute__((always_inline)) ~KernelScope() {
         times.end = clock_low();
@@ -93,8 +98,8 @@ inline __attribute__((always_inline)) void waypoint() {
 
 #if !defined(WATCHER_ENABLED)
 #undef WAYPOINT
-#define WAYPOINT(name)                               \
-    flight_recorder::waypoint<                       \
+#define WAYPOINT(name)                                \
+    flight_recorder::waypoint<                        \
         flight_recorder::is_wait(name, "CRB", "CWF"), \
         flight_recorder::is_wait(name, "NS", "NSM"),  \
         std::string_view(name).back() == 'W'>()
@@ -118,7 +123,9 @@ constexpr uint32_t BATCH_PASSES = 4;
 constexpr uint32_t IDLE_PASSES = 4096;
 
 // Firmware statics, so a launch message that the dispatcher overwrites after `done` is never read late.
-static uint32_t launch_start;
+#elif defined(COMPILE_FOR_BRISC) && !defined(DISPATCH_KERNEL)
+#undef DeviceZoneScopedMainChildN
+#define DeviceZoneScopedMainChildN(name) flight_recorder::control()->go = flight_recorder::clock_low();
 static uint32_t launch_program;
 static uint32_t launch_enables;
 static uint32_t words_seen[2];
@@ -254,7 +261,6 @@ __attribute__((noinline)) void trace_replayed() {
 }
 
 inline __attribute__((always_inline)) void begin(volatile tt_l1_ptr launch_msg_t* launch) {
-    launch_start = clock_low();
     launch_program = launch->kernel_config.host_assigned_id;
     launch_enables = launch->kernel_config.enables & 0x1F;
     control()->running = launch_program;
@@ -280,6 +286,7 @@ __attribute__((noinline)) void compose() {
         fpu = reg_read32(RISCV_DEBUG_REG_PERF_CNT_OUT_H_FPU);
         reg_write(RISCV_DEBUG_REG_PERF_CNT_FPU1, SELECT_SFPU);
         const uint32_t unpacker_now = reg_read32(RISCV_DEBUG_REG_PERF_CNT_OUT_H_TDMA_UNPACK);
+    control()->go = 0;
         const uint32_t packer_now = reg_read32(RISCV_DEBUG_REG_PERF_CNT_OUT_H_TDMA_PACK);
         while (reg_read32(RISCV_DEBUG_REG_PERF_CNT_FPU1) != SELECT_SFPU);  // the output follows the selection later
         sfpu = reg_read32(RISCV_DEBUG_REG_PERF_CNT_OUT_H_FPU);
@@ -298,7 +305,8 @@ __attribute__((noinline)) void compose() {
     words_seen[0] = received;
     words_seen[1] = sent;
 
-    const uint32_t cycles = now - launch_start;
+    const uint32_t go = control()->go;
+    const uint32_t cycles = now - go;
     const uint32_t shift = shift_for(cycles);
     const uint32_t noc_shift = shift_for(reads | writes);
     volatile tt_l1_ptr uint32_t* out =
@@ -310,8 +318,8 @@ __attribute__((noinline)) void compose() {
         check ^= value;
     };
     word(launch_program);
-    word((replays & 0xFFFF) | (now_hi - (launch_start > now)) << 16);
-    word(launch_start);
+    word((replays & 0xFFFF) | (now_hi - (go > now)) << 16);
+    word(go);
     word(cycles >> shift | (enables | shift << TIME_SHIFT_BIT | noc_shift << NOC_SHIFT_BIT) << 16);
     word(fpu >> shift | (sfpu >> shift) << 16);
     word(unpacker >> shift | (packer >> shift) << 16);
@@ -374,3 +382,5 @@ struct OpScope {
 }  // namespace flight_recorder
 
 #endif
+#undef FLIGHT_RECORDER_GO
+#define FLIGHT_RECORDER_GO() (flight_recorder::control()->go = flight_recorder::clock_low())
