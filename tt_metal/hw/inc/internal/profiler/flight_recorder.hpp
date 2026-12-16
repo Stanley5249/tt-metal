@@ -10,7 +10,7 @@
 // batches while the core waits for work. DRAM writes are posted, and the next kernel starts only after they have left
 // the core. Level 1 adds one store to the BRISC kernel, because a core loads its next op before the dispatcher lets it
 // run, and only the kernel sees that moment. At level 2 the data movement kernels also time themselves and their
-// blocking waits.
+// blocking waits. Level 3 adds the marks that kernel authors place.
 //
 // Included at the end of kernel_profiler.hpp, where it replaces the no-op hooks.
 
@@ -48,6 +48,24 @@ inline __attribute__((always_inline)) volatile tt_l1_ptr Staging<RECORD_BYTES>* 
 }
 
 #if defined(KERNEL_BUILD)
+#if FLIGHT_RECORDER >= 3
+
+struct Span {
+    volatile tt_l1_ptr uint32_t& sum;
+    const uint32_t start = clock_low();
+    inline __attribute__((always_inline)) ~Span() { sum += clock_low() - start; }
+};
+
+#define FLIGHT_JOIN_(a, b) a##b
+#define FLIGHT_JOIN(a, b) FLIGHT_JOIN_(a, b)
+#undef FLIGHT_SPAN
+#define FLIGHT_SPAN(mark) \
+    const flight_recorder::Span FLIGHT_JOIN(flight_span_, __LINE__) { flight_recorder::staging()->marks[mark] }
+#undef FLIGHT_POINT
+#define FLIGHT_POINT(mark) \
+    flight_recorder::staging()->marks[mark] = flight_recorder::clock_low() - flight_recorder::control()->go
+
+#endif
 #if FLIGHT_RECORDER >= 2 && !defined(DISPATCH_KERNEL) && !defined(COMPILE_FOR_TRISC)
 
 // All of this must stay small. A program whose binaries outgrow half of the kernel ring in L1 can no longer be loaded
@@ -105,6 +123,9 @@ inline __attribute__((always_inline)) void waypoint() {
         std::string_view(name).back() == 'W'>()
 #endif
 
+#elif defined(COMPILE_FOR_BRISC) && !defined(DISPATCH_KERNEL)
+#undef DeviceZoneScopedMainChildN
+#define DeviceZoneScopedMainChildN(name) flight_recorder::control()->go = flight_recorder::clock_low();
 #endif
 #elif defined(COMPILE_FOR_BRISC)
 
@@ -123,9 +144,6 @@ constexpr uint32_t BATCH_PASSES = 4;
 constexpr uint32_t IDLE_PASSES = 4096;
 
 // Firmware statics, so a launch message that the dispatcher overwrites after `done` is never read late.
-#elif defined(COMPILE_FOR_BRISC) && !defined(DISPATCH_KERNEL)
-#undef DeviceZoneScopedMainChildN
-#define DeviceZoneScopedMainChildN(name) flight_recorder::control()->go = flight_recorder::clock_low();
 static uint32_t launch_program;
 static uint32_t launch_enables;
 static uint32_t words_seen[2];
@@ -239,6 +257,11 @@ __attribute__((noinline)) void init() {
     for (uint32_t i = 0; i < sizeof(Staging<RECORD_BYTES>::records) / sizeof(uint32_t); i++) {
         records[i] = 0;
     }
+#if FLIGHT_RECORDER >= 3
+    for (uint32_t i = 0; i < MARKS; i++) {
+        staging()->marks[i] = 0;
+    }
+#endif
     // Debug registers keep their values between processes, and a bit that is still set here would hide every edge.
     reg_write(RISCV_DEBUG_REG_PERF_CNT_ALL, 0);
     constexpr uint32_t banks[][2] = {
@@ -263,6 +286,7 @@ __attribute__((noinline)) void trace_replayed() {
 inline __attribute__((always_inline)) void begin(volatile tt_l1_ptr launch_msg_t* launch) {
     launch_program = launch->kernel_config.host_assigned_id;
     launch_enables = launch->kernel_config.enables & 0x1F;
+    control()->go = 0;
     control()->running = launch_program;
 }
 
@@ -286,7 +310,6 @@ __attribute__((noinline)) void compose() {
         fpu = reg_read32(RISCV_DEBUG_REG_PERF_CNT_OUT_H_FPU);
         reg_write(RISCV_DEBUG_REG_PERF_CNT_FPU1, SELECT_SFPU);
         const uint32_t unpacker_now = reg_read32(RISCV_DEBUG_REG_PERF_CNT_OUT_H_TDMA_UNPACK);
-    control()->go = 0;
         const uint32_t packer_now = reg_read32(RISCV_DEBUG_REG_PERF_CNT_OUT_H_TDMA_PACK);
         while (reg_read32(RISCV_DEBUG_REG_PERF_CNT_FPU1) != SELECT_SFPU);  // the output follows the selection later
         sfpu = reg_read32(RISCV_DEBUG_REG_PERF_CNT_OUT_H_FPU);
@@ -341,6 +364,14 @@ __attribute__((noinline)) void compose() {
     word((brisc_semaphore >> shift & has_brisc) | ((ncrisc_end - ncrisc_start) >> shift << 16 & has_ncrisc));
     word((ncrisc_buffer >> shift | (ncrisc_semaphore >> shift) << 16) & has_ncrisc);
 #endif
+#if FLIGHT_RECORDER >= 3
+    for (uint32_t i = 0; i < MARKS; i += 2) {
+        volatile tt_l1_ptr uint32_t* marks = &staging()->marks[i];
+        word(marks[0] >> shift | (marks[1] >> shift) << 16);
+        marks[0] = 0;
+        marks[1] = 0;
+    }
+#endif
     const uint32_t sequence = composed & 0xFFFF;
     *first = sequence | (((check ^ (check >> 16)) ^ sequence) << 16);
 
@@ -374,6 +405,8 @@ struct OpScope {
 #define DeviceZoneScopedMainN(name) flight_recorder::OpScope flight_recorder_op_scope;
 #undef DeviceZoneSetCounter
 #define DeviceZoneSetCounter(counter) flight_recorder::begin(launch_msg_address)
+#undef FLIGHT_RECORDER_GO
+#define FLIGHT_RECORDER_GO() (flight_recorder::control()->go = flight_recorder::clock_low())
 #undef FLIGHT_RECORDER_IDLE
 #define FLIGHT_RECORDER_IDLE() flight_recorder::idle()
 
@@ -382,5 +415,3 @@ struct OpScope {
 }  // namespace flight_recorder
 
 #endif
-#undef FLIGHT_RECORDER_GO
-#define FLIGHT_RECORDER_GO() (flight_recorder::control()->go = flight_recorder::clock_low())

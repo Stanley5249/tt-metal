@@ -43,13 +43,14 @@ constexpr uint32_t TIME_SHIFT_BIT = 5;
 constexpr uint32_t NOC_SHIFT_BIT = 10;
 static_assert(sizeof(OpRecord) == 32);
 
-// Follows each OpRecord when FLIGHT_RECORDER is 2, and the check covers both. Here the two data movement kernels time
+// Follows each OpRecord from level 2 on, and the check covers both. Here the two data movement kernels time
 // themselves. The rest of a kernel's time went into moving data, and OpRecord's counters say what the compute threads
 // did.
+constexpr uint32_t MARKS = 10;
 struct OpWaits {
     uint16_t brisc[3];  // how long the kernel ran, waited for a circular buffer, and waited for a semaphore
     uint16_t ncrisc[3];
-    uint32_t zero[5];
+    uint16_t marks[MARKS];  // level 3: what FLIGHT_SPAN and FLIGHT_POINT of any kernel on the core measured
 };
 static_assert(sizeof(OpWaits) == sizeof(OpRecord));
 
@@ -95,6 +96,7 @@ static_assert(sizeof(Control) <= STAGING_OFFSET);
 template <uint32_t RecordBytes>
 struct Staging {
     KernelTimes kernels[2];  // BRISC, NCRISC
+    uint32_t marks[MARKS];
     alignas(32) Progress progress;
     uint8_t records[STAGING_RECORDS][RecordBytes];
 };

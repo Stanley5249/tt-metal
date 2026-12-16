@@ -83,7 +83,7 @@ ChipReader::ChipReader(Recorder& recorder, MetalEnvImpl& env, Device& device, ui
     cluster_(env.get_cluster()),
     chip_(device.id()),
     opening_(opening),
-    record_bytes_(sizeof(OpRecord) * level()) {
+    record_bytes_(sizeof(OpRecord) * std::min(level(), 2u)) {
     const auto& hal = env.get_hal();
     control_address_ = hal.get_dev_addr(HalProgrammableCoreType::TENSIX, HalL1MemAddrType::PROFILER);
     subordinates_address_ = hal.get_dev_addr(HalProgrammableCoreType::TENSIX, HalL1MemAddrType::MAILBOX) +

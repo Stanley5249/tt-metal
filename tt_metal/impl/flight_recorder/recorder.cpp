@@ -73,8 +73,8 @@ Recorder::Recorder(const std::filesystem::path& directory, size_t buffer_bytes) 
     definitions_(open((directory / "definitions.jsonl").c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600)),
     records(
         directory / "records",
-        level() == 2 ? sizeof(WaitsRow) : sizeof(RecordRow),
-        level() == 2 ? WaitsRow::COLUMNS : RecordRow::COLUMNS,
+        level() > 1 ? sizeof(WaitsRow) : sizeof(RecordRow),
+        level() > 1 ? WaitsRow::COLUMNS : RecordRow::COLUMNS,
         RECORD_FILE,
         std::max<uint32_t>(buffer_bytes / RECORD_FILE, 2)),
     replays(directory / "replays", SMALL_FILE, 8),

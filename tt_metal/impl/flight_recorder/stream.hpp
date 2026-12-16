@@ -56,7 +56,7 @@ struct RecordRow {
 };
 struct WaitsRow : RecordRow {
     ::flight_recorder::OpWaits waits;
-    static constexpr std::string_view COLUMNS = FLIGHT_RECORDER_RECORD_COLUMNS " brisc:3*2 ncrisc:3*2 zero:5*4";
+    static constexpr std::string_view COLUMNS = FLIGHT_RECORDER_RECORD_COLUMNS " brisc:3*2 ncrisc:3*2 mark:10*2";
 };
 
 // One trace replay on one chip, from what every core noted when it and the next replay arrived. Times are the cores'
