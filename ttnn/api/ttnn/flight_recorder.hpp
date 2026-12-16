@@ -33,9 +33,6 @@ void define_op(
 
 // Records one enqueued op: args are the runtime id that device records carry, the program number, the trace id
 // plus one while a trace is captured, and whether the program cache hit.
-// Writes the state of each memory's allocator, at most once in 50 ms.
-void sample_memory(const distributed::MeshDevice& device);
-
 template <typename Attributes, typename TensorArgs, typename TensorReturn>
 void record_op(
     std::string_view name,
@@ -48,7 +45,6 @@ void record_op(
     const Attributes& attributes,
     const TensorArgs& tensor_args,
     const TensorReturn& tensor_return) {
-    sample_memory(device);
     const auto trace = tt::tt_metal::experimental::inspector::GetCurrentMeshTraceId(queue);
     const uint64_t end_ns = metal::now_ns();
     for (const auto& [range, program] : workload.get_programs()) {

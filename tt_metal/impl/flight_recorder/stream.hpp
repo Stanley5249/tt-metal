@@ -7,11 +7,11 @@
 // The files a recorded process writes. Each kind of row has its own stream, and a stream is a series of fixed-size
 // files that the process maps and fills:
 //
-//   <directory>/<pid>/<stream>.<number>   StreamHeader, schema, then rows from STREAM_DATA_OFFSET
+//   <directory>/<pid>/<stream>.<number>   StreamHeader, columns, then rows from STREAM_DATA_OFFSET
 //
-// A file is never rewritten, so a reader can copy rows at any time, also after the process died. A reader deletes the
-// files it has finished. When more than `kept_files` exist, the writer deletes the oldest one, and the gap in the row
-// numbers shows how much was lost. The schema is a numpy dtype, so a reader needs no knowledge of the structs below.
+// Rows never change once written, so a reader can copy them at any time, also after the process died. A reader takes a
+// file when the writer is done with it, and deletes it. When more than `kept_files` exist, the writer deletes the
+// oldest one, and the gap in the row numbers shows how much was lost.
 
 #include <atomic>
 #include <cstddef>
@@ -19,7 +19,7 @@
 #include <filesystem>
 #include <mutex>
 #include <span>
-#include <string>
+#include <string_view>
 
 #include "hostdev/flight_recorder.h"
 
@@ -29,47 +29,46 @@ constexpr size_t STREAM_DATA_OFFSET = 4096;
 
 struct StreamHeader {
     char magic[8];  // "TTSTREAM"
-    uint32_t row_bytes;
-    uint32_t schema_bytes;        // the schema follows this header
+    uint64_t row_bytes;
     uint64_t first;               // number of the file's first row in the whole stream
-    uint64_t capacity;            // rows that fit
     std::atomic<uint64_t> count;  // rows written
     std::atomic<uint64_t> done;   // 1 when the writer will not add rows
 };
 static_assert(std::atomic<uint64_t>::is_always_lock_free);
 
+// Each row names its columns as "name:bytes" or "name:count*bytes", all unsigned, in the order of its fields. They go
+// into the file, so a reader has no copy of these structs.
+
 // One op on one core, as the core wrote it. The host adds where it came from.
+#define FLIGHT_RECORDER_RECORD_COLUMNS                                                                          \
+    "index:4 stretch:4 replay:4 opening:1 chip:1 x:1 y:1 sequence:2 check:2 program:4 replay_low:2 start_hi:2 " \
+    "start_lo:4 cycles:2 flags:2 fpu:2 sfpu:2 unpacker:2 packer:2 noc_read:2 noc_write:2"
 struct RecordRow {
-    uint64_t index;   // number of the record in this core's lifetime
-    uint32_t replay;  // trace replays this core had seen; the full number behind record.trace_replay
-    uint8_t opening;  // which opening of the chip in this process
+    uint32_t index;    // number of the record in this core's lifetime
+    uint32_t stretch;  // rises when the host skipped records, so equal numbers mean an unbroken run
+    uint32_t replay;   // the full number behind record.replay
+    uint8_t opening;   // which opening of the chip in this process
     uint8_t chip;
     uint8_t x;  // logical core
     uint8_t y;
     ::flight_recorder::OpRecord record;
+    static constexpr std::string_view COLUMNS = FLIGHT_RECORDER_RECORD_COLUMNS;
 };
-static_assert(sizeof(RecordRow) == 80);
+struct WaitsRow : RecordRow {
+    ::flight_recorder::OpWaits waits;
+    static constexpr std::string_view COLUMNS = FLIGHT_RECORDER_RECORD_COLUMNS " brisc:3*2 ncrisc:3*2 zero:5*4";
+};
 
-// One trace replay on one chip, read or not. Times are the cores' cycles, the earliest begin and the latest end.
+// One trace replay on one chip, from what every core noted when it and the next replay arrived. Times are the cores'
+// cycles, the earliest begin and the latest end.
 struct ReplayRow {
     uint64_t begin;  // the replay reached the first core
     uint64_t end;    // the last op before the next replay ended on the last core
-    uint64_t trace;  // address of the trace's buffer, as in the trace.submit event
     uint32_t replay;
     uint32_t records;  // what the cores wrote for it
-    uint8_t opening;
-    uint8_t chip;
-    uint8_t read;    // a ReadReason
-    uint8_t pad[5];  // makes the size a multiple of 8
-};
-
-enum class ReadReason : uint8_t {
-    Skipped = 0,
-    Sampled = 1,  // chosen at random before it ran, the same replays on every chip
-    First = 2,    // among the first replays of its trace
-    Slow = 3,     // took longer than its trace usually does on this chip
-    Idle = 4,     // the chip sent no other replay for a while, so there was time to read it
-    Lost = 5,     // chosen, but overwritten on the device before the host came
+    uint32_t opening;
+    uint32_t chip;
+    static constexpr std::string_view COLUMNS = "begin:8 end:8 replay:4 records:4 opening:4 chip:4";
 };
 
 struct ClockRow {
@@ -78,81 +77,100 @@ struct ClockRow {
     uint64_t cycles;
     uint32_t opening;
     uint32_t chip;
+    static constexpr std::string_view COLUMNS = "before_ns:8 after_ns:8 cycles:8 opening:4 chip:4";
 };
-
-enum class EventKind : uint32_t { Span = 0, Instant = 1 };
 
 struct EventRow {
     uint64_t start_ns;
-    uint64_t end_ns;
+    uint64_t end_ns;  // equal to start_ns for a moment
     uint64_t args[4];
     uint32_t thread;
-    uint32_t kind;
     uint32_t name;  // numbers of {"kind": "string"} lines in the definitions
     uint32_t text;
+    uint32_t reserved;
+    static constexpr std::string_view COLUMNS = "start_ns:8 end_ns:8 args:4*8 thread:4 name:4 text:4 reserved:4";
 };
 
-// What one drain thread did so far.
+// What one chip and its reader did so far.
 struct TelemetryRow {
     uint64_t time_ns;
+    uint64_t composed;     // records the cores wrote
+    uint64_t read;         // records copied to the stream
+    uint64_t overwritten;  // chosen, but gone from the device before the host came
+    uint64_t invalid;      // failed the sequence or check test
+    uint64_t read_ns;      // host time spent in device reads
+    uint64_t busy_cycles;  // core time spent recording, summed over cores
     uint32_t opening;
     uint32_t chip;
-    uint64_t cores;
-    uint64_t polls;
-    uint64_t composed;       // records the cores wrote
-    uint64_t read;           // records copied to the stream
-    uint64_t skipped;        // left behind to stay inside the budget
-    uint64_t lost;           // overwritten on the device before the host came
-    uint64_t invalid;        // failed the sequence or check test
-    uint64_t read_ns;        // host time spent in device reads
-    uint64_t busy_cycles;    // core time spent recording, summed over cores
-    uint64_t forced_pushes;  // batches that a busy core sent between two ops
+    static constexpr std::string_view COLUMNS =
+        "time_ns:8 composed:8 read:8 overwritten:8 invalid:8 read_ns:8 busy_cycles:8 opening:4 chip:4";
 };
 
-// Returns the numpy dtype of a row as JSON.
-template <typename Row>
-std::string schema_of();
+// The bytes that a list of columns takes.
+consteval size_t row_bytes(std::string_view columns) {
+    size_t total = 0;
+    size_t count = 1;
+    size_t number = 0;
+    bool in_size = false;
+    for (const char c : columns) {
+        if (c == ':') {
+            in_size = true;
+        } else if (c == '*') {
+            count = number;
+            number = 0;
+        } else if (c == ' ') {
+            total += count * number;
+            count = 1;
+            number = 0;
+            in_size = false;
+        } else if (in_size) {
+            number = number * 10 + (c - '0');
+        }
+    }
+    return total + count * number;
+}
 
 class StreamWriter {
 public:
     // Creates files that hold `file_bytes` each. Keeps the newest `kept_files`.
     StreamWriter(
-        std::filesystem::path path, size_t row_bytes, std::string schema, size_t file_bytes, uint32_t kept_files);
-    ~StreamWriter();
+        std::filesystem::path path, size_t row_bytes, std::string_view columns, size_t file_bytes, uint32_t kept_files);
     StreamWriter(const StreamWriter&) = delete;
     StreamWriter& operator=(const StreamWriter&) = delete;
 
     void append(std::span<const std::byte> rows);
+    // Ends a file that has rows and is old enough, so that a reader sees them. The age grows with the stream's, so a
+    // long run does not leave thousands of files.
+    void turn_page(uint64_t now_ns);
     // Tells readers that no more rows follow. The process may end at any time after this.
     void close();
 
 private:
-    // These need the mutex. Opening returns what went wrong, or nothing.
-    std::string open_file();
+    // These need the mutex.
+    void open_file();
     void close_file();
 
     std::mutex mutex_;
     std::filesystem::path path_;
     size_t row_bytes_;
-    std::string schema_;
+    std::string_view columns_;
     size_t file_bytes_;
     uint32_t kept_files_;
     uint32_t number_ = 0;
     uint64_t written_ = 0;
+    uint64_t started_ns_ = 0;
+    uint64_t opened_ns_ = 0;
     StreamHeader* header_ = nullptr;
 };
 
 template <typename Row>
-class Stream {
+class Stream : public StreamWriter {
 public:
+    static_assert(row_bytes(Row::COLUMNS) == sizeof(Row));
     Stream(const std::filesystem::path& path, size_t file_bytes, uint32_t kept_files) :
-        writer_(path, sizeof(Row), schema_of<Row>(), file_bytes, kept_files) {}
-    void append(std::span<const Row> rows) { writer_.append(std::as_bytes(rows)); }
+        StreamWriter(path, sizeof(Row), Row::COLUMNS, file_bytes, kept_files) {}
+    void append(std::span<const Row> rows) { StreamWriter::append(std::as_bytes(rows)); }
     void append(const Row& row) { append(std::span(&row, 1)); }
-    void close() { writer_.close(); }
-
-private:
-    StreamWriter writer_;
 };
 
 }  // namespace tt::tt_metal::flight_recorder

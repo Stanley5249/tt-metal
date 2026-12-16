@@ -4,14 +4,23 @@
 
 #pragma once
 
-// What the rest of tt-metal calls. See tt-metalium/experimental/flight_recorder.hpp for events.
+// What the rest of tt-metal calls, and the process-wide state behind it. Events go through
+// tt-metalium/experimental/flight_recorder.hpp.
 
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
+#include <mutex>
+#include <string>
 #include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <tt-metalium/buffer_types.hpp>
+
+#include "impl/flight_recorder/stream.hpp"
 
 namespace tt::tt_metal {
 class AllocatorImpl;
@@ -31,16 +40,61 @@ inline uint32_t level() {
     return value;
 }
 
-// Starts and stops one drain thread per chip. They do nothing when the recorder is off.
+// Starts and stops one reader thread per chip. They do nothing when the recorder is off.
 void start_devices(MetalEnvImpl& env, const std::vector<Device*>& devices);
 void stop_devices();
 
 void buffer_event(
     std::string_view event, BufferType type, uint64_t address, uint64_t size, const AllocatorImpl* allocator);
 
-// Writes what the dispatcher will do before each launch of a trace: the kernel bytes it sends, and the workers that
-// must have finished. `ring_bytes` is the L1 that holds kernels and their arguments.
-void trace_recorded(const std::vector<TraceNode*>& nodes, uint32_t ring_bytes);
+// Writes the kernel bytes that the dispatcher sends before each launch of a trace.
+void trace_recorded(const std::vector<TraceNode*>& nodes);
+
+// The one recorder of this process. It writes to <TT_METAL_FLIGHT_RECORDER>/<pid>/.
+class Recorder {
+public:
+    // Null when the recorder is off.
+    static Recorder* get();
+
+    // Returns the number that stands for `text` in events.
+    uint32_t string(std::string_view text);
+    // Appends one JSON object to definitions.jsonl.
+    void define(std::string_view line);
+    // Whether this is the first call for a program.
+    bool is_new(uint64_t program);
+    void turn_pages(uint64_t now_ns);
+    void close();
+
+    // Bytes that each chip may be read per second, and after how many bytes that rate halves (0: never), so that a
+    // run of any length fits on a disk.
+    const uint64_t bytes_per_second;
+    const uint64_t halving_bytes;
+    uint8_t openings = 0;
+    std::atomic<uint64_t> replays_submitted = 0;
+
+private:
+    struct TextHash {
+        using is_transparent = void;
+        size_t operator()(std::string_view s) const { return std::hash<std::string_view>{}(s); }
+    };
+
+    Recorder(const std::filesystem::path& directory, size_t buffer_bytes);
+    void append(std::string_view line);  // needs the mutex
+
+    int definitions_;
+    std::mutex mutex_;
+    uint32_t next_string_ = 0;
+    std::unordered_map<std::string, uint32_t, TextHash, std::equal_to<>> strings_;
+    std::unordered_set<uint64_t> programs_;
+
+public:
+    StreamWriter records;  // of RecordRow or WaitsRow
+    Stream<ReplayRow> replays;
+    Stream<ClockRow> clocks;
+    Stream<EventRow> events;
+    Stream<EventRow> captures;  // the events around the capture of a trace
+    Stream<TelemetryRow> telemetry;
+};
 
 }  // namespace flight_recorder
 }  // namespace tt::tt_metal

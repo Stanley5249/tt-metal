@@ -6,10 +6,10 @@
 
 // Device half of the flight recorder; see hostdev/flight_recorder.h for the record.
 //
-// Every kernel stamps its start and end in L1, and at level 2 also sums its blocking waits. BRISC
-// firmware reads those after it has told the dispatcher that the core is done, composes one record in L1, and
-// sends records to DRAM while it waits for the next go. A core that never idles sends a batch when its L1 ring
-// is half full. DRAM writes are posted and drained before the next kernel reads the NoC counters.
+// BRISC firmware composes a record after it has told the dispatcher that the core is done, and sends records to DRAM in
+// batches while the core waits for work. DRAM writes are posted, and the next kernel starts only after they have left
+// the core. Level 1 leaves the kernels alone, so their binaries are the same as without the recorder. At level 2 the
+// data movement kernels also time themselves and their blocking waits.
 //
 // Included at the end of kernel_profiler.hpp, where it replaces the no-op hooks.
 
@@ -36,119 +36,114 @@ inline __attribute__((always_inline)) volatile tt_l1_ptr Control* control() {
     return reinterpret_cast<volatile tt_l1_ptr Control*>(GET_MAILBOX_ADDRESS_DEV(profiler.control_vector));
 }
 
-inline __attribute__((always_inline)) volatile tt_l1_ptr Staging* staging() {
+constexpr uint32_t RECORD_BYTES = FLIGHT_RECORDER >= 2 ? sizeof(OpRecord) + sizeof(OpWaits) : sizeof(OpRecord);
+
+inline __attribute__((always_inline)) volatile tt_l1_ptr Staging<RECORD_BYTES>* staging() {
     static_assert(offsetof(profiler_msg_t, buffer) == STAGING_OFFSET);
-    return reinterpret_cast<volatile tt_l1_ptr Staging*>(GET_MAILBOX_ADDRESS_DEV(profiler.buffer));
+    static_assert(sizeof(Staging<RECORD_BYTES>) <= sizeof(profiler_msg_t::buffer));
+    return reinterpret_cast<volatile tt_l1_ptr Staging<RECORD_BYTES>*>(GET_MAILBOX_ADDRESS_DEV(profiler.buffer));
 }
 
-#if defined(KERNEL_BUILD) && !defined(DISPATCH_KERNEL)
+#if defined(KERNEL_BUILD)
+#if FLIGHT_RECORDER >= 2 && !defined(DISPATCH_KERNEL) && !defined(COMPILE_FOR_TRISC)
 
-constexpr uint32_t WAIT_CB = 0;
-constexpr uint32_t WAIT_SEM = 1;
-constexpr uint32_t WAIT_NOC = 2;
-inline uint32_t waits[3];
+// All of this must stay small. A program whose binaries outgrow half of the kernel ring in L1 can no longer be loaded
+// while the one before it runs, which costs far more than the instructions do.
+
+// Circular buffers are waited for in the innermost loops, so their sum lives in a register that the compiler never
+// uses.
+register uint32_t buffer_wait asm("tp");
+
+inline uint32_t semaphore_wait;
 
 struct KernelScope {
-    volatile tt_l1_ptr RiscSlot* slot = &staging()->riscs[RISC];
+    volatile tt_l1_ptr KernelTimes& times = staging()->kernels[RISC];
     inline __attribute__((always_inline)) KernelScope() {
-        waits[0] = waits[1] = waits[2] = 0;
-        slot->start = clock_low();
+        buffer_wait = 0;
+        semaphore_wait = 0;
+        times.start = clock_low();
     }
     inline __attribute__((always_inline)) ~KernelScope() {
-        slot->end = clock_low();
-        slot->wait[0] = waits[0];
-        slot->wait[1] = waits[1];
-        slot->wait[2] = waits[2];
+        times.end = clock_low();
+        times.buffer_wait = buffer_wait;
+        times.semaphore_wait = semaphore_wait;
     }
 };
 
 // Waypoints already enclose every blocking wait of the dataflow API: the name ends in W before the wait and in D after
-// it. The other letters say what it waits for. These stay out of line: a kernel waits in many places, and a program
-// whose binaries outgrow half of the kernel ring in L1 can no longer be loaded while the one before it runs.
-inline uint32_t wait_start;
-__attribute__((noinline)) void wait_begins() { wait_start = clock_low(); }
-template <uint32_t kind>
-__attribute__((noinline)) void wait_ends() {
-    waits[kind] += clock_low() - wait_start;
+// it. The other letters say what it waits for.
+constexpr bool is_waypoint(const char* name, const char* wait, char end) {
+    for (; *wait != 0; name++, wait++) {
+        if (*name != *wait) {
+            return false;
+        }
+    }
+    return name[0] == end && name[1] == 0;
+}
+constexpr bool is_buffer(const char* name, char end) {
+    return is_waypoint(name, "CRB", end) || is_waypoint(name, "CWF", end);
+}
+constexpr bool is_semaphore(const char* name, char end) {
+    return is_waypoint(name, "NS", end) || is_waypoint(name, "NSM", end);
 }
 
-// A name of three or four letters without its last one, as a number.
-constexpr uint32_t waypoint_subject(const char* name) {
-    uint32_t subject = 0;
-    for (; name[1] != 0; name++) {
-        subject = subject << 8 | static_cast<uint8_t>(name[0]);
-    }
-    return subject;
-}
-constexpr char waypoint_end(const char* name) {
-    while (name[1] != 0) {
-        name++;
-    }
-    return name[0];
-}
-constexpr uint32_t NOT_A_WAIT = 3;
-constexpr uint32_t wait_kind(uint32_t subject) {
-    for (const char* name : {"CRB_", "CWF_"}) {
-        if (subject == waypoint_subject(name)) {
-            return WAIT_CB;
-        }
-    }
-    for (const char* name : {"NS_", "NSM_", "NSD_"}) {
-        if (subject == waypoint_subject(name)) {
-            return WAIT_SEM;
-        }
-    }
-    // Barriers for reads, writes, sent writes, atomics and all of them, also by transaction id.
-    for (const char* name : {"NRB_", "NWB_", "NWF_", "NAB_", "NFB_", "NBT_", "NWT_", "NFT_"}) {
-        if (subject == waypoint_subject(name)) {
-            return WAIT_NOC;
-        }
-    }
-    return NOT_A_WAIT;
-}
-
-template <uint32_t subject, char end>
+template <bool buffer_begins, bool buffer_ends, bool semaphore_begins, bool semaphore_ends>
 inline __attribute__((always_inline)) void waypoint() {
-    constexpr uint32_t kind = wait_kind(subject);
-    if constexpr (kind != NOT_A_WAIT && end == 'W') {
-        wait_begins();
-    } else if constexpr (kind != NOT_A_WAIT && end == 'D') {
-        wait_ends<kind>();
+    if constexpr (buffer_begins) {
+        buffer_wait -= clock_low();
+    } else if constexpr (buffer_ends) {
+        buffer_wait += clock_low();
+    } else if constexpr (semaphore_begins) {
+        semaphore_wait -= clock_low();
+    } else if constexpr (semaphore_ends) {
+        semaphore_wait += clock_low();
     }
 }
 
 #undef DeviceZoneScopedMainChildN
 #define DeviceZoneScopedMainChildN(name) flight_recorder::KernelScope flight_recorder_kernel_scope;
 
-#if FLIGHT_RECORDER >= 2 && !defined(COMPILE_FOR_TRISC) && !defined(WATCHER_ENABLED)
+#if !defined(WATCHER_ENABLED)
 #undef WAYPOINT
-#define WAYPOINT(name) \
-    flight_recorder::waypoint<flight_recorder::waypoint_subject(name), flight_recorder::waypoint_end(name)>()
+#define WAYPOINT(name)                            \
+    flight_recorder::waypoint<                    \
+        flight_recorder::is_buffer(name, 'W'),    \
+        flight_recorder::is_buffer(name, 'D'),    \
+        flight_recorder::is_semaphore(name, 'W'), \
+        flight_recorder::is_semaphore(name, 'D')>()
 #endif
 
-#elif defined(COMPILE_FOR_BRISC) && !defined(KERNEL_BUILD)
+#endif
+#elif defined(COMPILE_FOR_BRISC)
 
-// Performance counter banks: reference period, mode (counter select in bits 8+), and control registers, and the
-// count. tt-llk's perf_counters headers name the selects.
-struct CounterBank {
-    uint32_t control;  // address of the third register
-    uint32_t count;
-};
-constexpr CounterBank FPU_BANK{RISCV_DEBUG_REG_PERF_CNT_FPU2, RISCV_DEBUG_REG_PERF_CNT_OUT_H_FPU};
-constexpr CounterBank UNPACK_BANK{RISCV_DEBUG_REG_PERF_CNT_TDMA_UNPACK2, RISCV_DEBUG_REG_PERF_CNT_OUT_H_TDMA_UNPACK};
-constexpr CounterBank PACK_BANK{RISCV_DEBUG_REG_PERF_CNT_TDMA_PACK2, RISCV_DEBUG_REG_PERF_CNT_OUT_H_TDMA_PACK};
-constexpr uint32_t SELECT_FPU = 0;
-constexpr uint32_t SELECT_SFPU = 1;
-constexpr uint32_t SELECT_UNPACK0_BUSY = 7;
-constexpr uint32_t SELECT_PACKER_BUSY = 18;
+// The Tensix performance counters; tt-llk's perf_counters headers name the selects. Two banks run all the time, and an
+// op's count is the difference between two reads. The FPU bank shows its counts only after a stop, and a start clears
+// them. Both act on the rising edge of their bit, so the two values alternate.
+constexpr uint32_t COUNTERS_START = 1;
+constexpr uint32_t COUNTERS_STOP = 2;
+constexpr uint32_t SELECT_FPU = 0 << 8;
+constexpr uint32_t SELECT_SFPU = 1 << 8;
+constexpr uint32_t SELECT_UNPACK0_BUSY = 7 << 8;
+constexpr uint32_t SELECT_PACKER_BUSY = 18 << 8;
+
+// Passes of the idle loop after which a core sends a full batch, or whatever it has.
+constexpr uint32_t BATCH_PASSES = 4;
+constexpr uint32_t IDLE_PASSES = 4096;
 
 // Firmware statics, so a launch message that the dispatcher overwrites after `done` is never read late.
 static uint32_t launch_start;
 static uint32_t launch_program;
-static uint32_t launch_flags;
+static uint32_t launch_enables;
 static uint32_t words_seen[2];
+static uint32_t unpacker_seen;
+static uint32_t packer_seen;
 static uint32_t composed;
 static uint32_t pushed;
+static uint32_t replays;
+static uint32_t idle_passes;
+static uint32_t busy;
+static uint32_t last_end_lo;
+static uint32_t last_end_hi;
 
 inline __attribute__((always_inline)) void reg_write(uint32_t address, uint32_t value) {
     *reinterpret_cast<volatile tt_reg_ptr uint32_t*>(address) = value;
@@ -158,11 +153,8 @@ inline __attribute__((always_inline)) uint32_t reg_read32(uint32_t address) {
     return *reinterpret_cast<volatile tt_reg_ptr uint32_t*>(address);
 }
 
-__attribute__((noinline)) void read_clock(uint32_t& high, uint32_t& low) {
-    volatile tt_reg_ptr uint32_t* clock = reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
-    kernel_profiler::read_split_counter(
-        [clock]() -> uint32_t { return clock[1]; }, [clock]() -> uint32_t { return clock[0]; }, high, low);
-}
+// Reading the low half latches the high one.
+inline __attribute__((always_inline)) uint32_t clock_high() { return reg_read32(RISCV_DEBUG_REG_WALL_CLOCK_H); }
 
 // The shift that fits `value` in 16 bits.
 inline uint32_t shift_for(uint32_t value) {
@@ -174,242 +166,204 @@ inline uint32_t shift_for(uint32_t value) {
     return shift;
 }
 
-// Words this core moved as a NoC master since the last call.
-inline uint32_t noc_words(uint32_t direction) {
-    uint32_t total = 0;
-    for (uint32_t noc = 0; noc < NUM_NOCS; noc++) {
-        if (direction == 0) {
-            total += NOC_STATUS_READ_REG(noc, NIU_MST_RD_DATA_WORD_RECEIVED);
-        } else {
-            total += NOC_STATUS_READ_REG(noc, NIU_MST_NONPOSTED_WR_DATA_WORD_SENT);
-            total += NOC_STATUS_READ_REG(noc, NIU_MST_POSTED_WR_DATA_WORD_SENT);
-        }
-    }
-    const uint32_t moved = total - words_seen[direction];
-    words_seen[direction] = total;
-    return moved;
+// Words this core ever received and sent as a NoC master.
+inline __attribute__((always_inline)) uint32_t words_received() {
+    const uint32_t noc0 = NOC_STATUS_READ_REG(0, NIU_MST_RD_DATA_WORD_RECEIVED);
+    const uint32_t noc1 = NOC_STATUS_READ_REG(1, NIU_MST_RD_DATA_WORD_RECEIVED);
+    return noc0 + noc1;
+}
+inline __attribute__((always_inline)) uint32_t words_sent() {
+    const uint32_t nonposted0 = NOC_STATUS_READ_REG(0, NIU_MST_NONPOSTED_WR_DATA_WORD_SENT);
+    const uint32_t posted0 = NOC_STATUS_READ_REG(0, NIU_MST_POSTED_WR_DATA_WORD_SENT);
+    const uint32_t nonposted1 = NOC_STATUS_READ_REG(1, NIU_MST_NONPOSTED_WR_DATA_WORD_SENT);
+    const uint32_t posted1 = NOC_STATUS_READ_REG(1, NIU_MST_POSTED_WR_DATA_WORD_SENT);
+    return nonposted0 + posted0 + nonposted1 + posted1;
 }
 
-// Both writes matter: a bank starts and stops on a rising edge.
-inline __attribute__((always_inline)) void control_counters(uint32_t value) {
-    reg_write(FPU_BANK.control, value);
-    reg_write(UNPACK_BANK.control, value);
-    reg_write(PACK_BANK.control, value);
+inline __attribute__((always_inline)) bool enabled() { return control()->enabled == ENABLED; }
+
+inline void write_to_dram(uint32_t source, uint32_t bank, uint32_t address, uint32_t bytes) {
+    ncrisc_noc_fast_write_any_len<DM_DEDICATED_NOC>(
+        noc_index,
+        write_cmd_buf,
+        source,
+        get_noc_addr_from_bank_id<true>(bank, address, noc_index),
+        bytes,
+        NOC_UNICAST_WRITE_VC,
+        false,
+        false,
+        1,
+        true,
+        true);
 }
 
-inline __attribute__((always_inline)) void select_counter(const CounterBank& bank, uint32_t select) {
-    reg_write(bank.control - 4, select << 8);
-    while (reg_read32(bank.control - 4) != select << 8);  // the output follows the selection later
-}
-
-// Sends the staged records to DRAM. Runs only between programs, so every kernel has drained its own writes.
-__attribute__((noinline)) void push() {
+// Sends the staged records, and then this core's progress to `row` of the table. Runs only between programs, so every
+// kernel has drained its own writes.
+__attribute__((noinline)) void push(uint32_t row) {
     volatile tt_l1_ptr Control* c = control();
     const uint32_t ring_mask = c->ring_mask;
+    const uint32_t low = clock_low();
+    const uint32_t high = clock_high();
     noc_posted_writes_num_issued[noc_index] = NOC_STATUS_READ_REG(noc_index, NIU_MST_POSTED_WR_REQ_SENT);
     while (pushed != composed) {
         const uint32_t staged = pushed & (STAGING_RECORDS - 1);
         const uint32_t slot = pushed & ring_mask;
         uint32_t count = composed - pushed;
-        if (count > STAGING_RECORDS - staged) {
-            count = STAGING_RECORDS - staged;
-        }
-        if (count > ring_mask + 1 - slot) {
-            count = ring_mask + 1 - slot;
-        }
-        const uint64_t target =
-            get_noc_addr_from_bank_id<true>(c->dram_bank, c->dram_address + slot * sizeof(OpRecord), noc_index);
-        ncrisc_noc_fast_write_any_len<DM_DEDICATED_NOC>(
-            noc_index,
-            write_cmd_buf,
-            reinterpret_cast<uint32_t>(&staging()->records[staged]),
-            target,
-            count * sizeof(OpRecord),
-            NOC_UNICAST_WRITE_VC,
-            false,
-            false,
-            1,
-            true,
-            true);
+        count = count > STAGING_RECORDS - staged ? STAGING_RECORDS - staged : count;
+        count = count > ring_mask + 1 - slot ? ring_mask + 1 - slot : count;
+        write_to_dram(
+            reinterpret_cast<uint32_t>(staging()->records[staged]),
+            c->ring_bank,
+            c->ring_address + slot * RECORD_BYTES,
+            count * RECORD_BYTES);
         pushed += count;
     }
+    const uint32_t words[7] = {replays, composed, pushed, busy, low, last_end_lo, high | last_end_hi << 16};
+    volatile tt_l1_ptr uint32_t* out = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(&staging()->progress);
+    uint32_t check = 0;
+    for (const uint32_t word : words) {
+        *out++ = word;
+        check ^= word;
+    }
+    *out = check;
+    write_to_dram(
+        reinterpret_cast<uint32_t>(&staging()->progress),
+        0,
+        c->table_address + row * c->table_stride,
+        sizeof(Progress));
     while (!ncrisc_noc_posted_writes_sent(noc_index));
-    noc_words(1);  // keep the recorder's own traffic out of the next op
-    c->pushed = pushed;
+    words_seen[1] = words_sent();  // keep the recorder's own traffic out of the next op
+    idle_passes = 0;
+    busy += clock_low() - low;
 }
 
-inline __attribute__((always_inline)) bool enabled() { return control()->enabled == ENABLED; }
-
 __attribute__((noinline)) void init() {
-    volatile tt_l1_ptr uint32_t* words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(control());
-    for (uint32_t i = 0; i < sizeof(Control) / sizeof(uint32_t); i++) {
-        words[i] = 0;
+    control()->enabled = 0;
+    control()->running = 0;
+    // compose() skips the words of a record that are always zero.
+    volatile tt_l1_ptr uint32_t* records = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(staging()->records);
+    for (uint32_t i = 0; i < sizeof(Staging<RECORD_BYTES>::records) / sizeof(uint32_t); i++) {
+        records[i] = 0;
     }
-    for (const CounterBank& bank : {FPU_BANK, UNPACK_BANK, PACK_BANK}) {
-        reg_write(bank.control - 8, 0xFFFFFFFF);
+    // Debug registers keep their values between processes, and a bit that is still set here would hide every edge.
+    reg_write(RISCV_DEBUG_REG_PERF_CNT_ALL, 0);
+    constexpr uint32_t banks[][2] = {
+        {RISCV_DEBUG_REG_PERF_CNT_FPU0, SELECT_FPU},
+        {RISCV_DEBUG_REG_PERF_CNT_TDMA_UNPACK0, SELECT_UNPACK0_BUSY},
+        {RISCV_DEBUG_REG_PERF_CNT_TDMA_PACK0, SELECT_PACKER_BUSY}};
+    for (const auto& [bank, select] : banks) {
+        reg_write(bank, 0xFFFFFFFF);  // reference period
+        reg_write(bank + 4, select);
+        reg_write(bank + 8, 0);
+        reg_write(bank + 8, COUNTERS_START);
     }
-    select_counter(FPU_BANK, SELECT_FPU);
-    select_counter(UNPACK_BANK, SELECT_UNPACK0_BUSY);
-    select_counter(PACK_BANK, SELECT_PACKER_BUSY);
 }
 
 __attribute__((noinline)) void trace_replayed() {
-    volatile tt_l1_ptr Control* c = control();
-    const uint32_t replay = c->trace_replays + 1;
-    uint32_t high;
-    uint32_t low;
-    read_clock(high, low);
-    volatile tt_l1_ptr TraceMark* mark = &staging()->marks[replay % TRACE_MARKS];
-    mark->composed = composed;
-    mark->begin_lo = low;
-    mark->begin_hi = high;
-    mark->end_lo = c->last_end_lo;
-    mark->end_hi = c->last_end_hi;
-    c->trace_replays = replay;
+    replays++;
+    if (enabled()) {
+        push(replays & (REPLAY_MARKS - 1));
+    }
 }
 
-__attribute__((noinline)) void begin(volatile tt_l1_ptr launch_msg_t* launch) {
+inline __attribute__((always_inline)) void begin(volatile tt_l1_ptr launch_msg_t* launch) {
     launch_start = clock_low();
     launch_program = launch->kernel_config.host_assigned_id;
-    launch_flags = (launch->kernel_config.enables & 0x1F) | ((launch->kernel_config.brisc_noc_id & 1) << 5) |
-                   ((launch->kernel_config.brisc_noc_mode == DM_DYNAMIC_NOC) << 6);
+    launch_enables = launch->kernel_config.enables & 0x1F;
     control()->running = launch_program;
-    control()->started = composed + ((launch_flags & 0x1F) != 0);
-    control_counters(0);
-    control_counters(1);
 }
 
-// Writes a record to L1 and folds its check as it goes.
-struct RecordWriter {
-    volatile tt_l1_ptr uint32_t* out;
-    uint32_t check = 0;
-
-    inline __attribute__((always_inline)) void word(uint32_t value) {
-        *out++ = value;
-        check ^= value;
-    }
-    inline __attribute__((always_inline)) void pair(uint32_t first, uint32_t second) { word(first | second << 16); }
-};
-
-// The instruction cache is cold here, so this favors little code over few instructions.
+// The instruction cache is cold here, so this favors little code over few instructions. Register and L1 reads are slow
+// but overlap, so they come in groups before their values are needed.
 __attribute__((noinline)) void compose() {
-    const uint32_t flags = launch_flags;
-    if ((flags & 0x1F) == 0 || !enabled()) {
+    const uint32_t now = clock_low();
+    const uint32_t now_hi = clock_high();
+    const uint32_t is_enabled = control()->enabled;
+    const uint32_t enables = launch_enables;
+    control()->running = 0;
+    if (enables == 0 || is_enabled != ENABLED) {
         return;
-    }
-    uint32_t now_hi;
-    uint32_t now;
-    read_clock(now_hi, now);
-    control_counters(0);
-    control_counters(2);
-
-    // Ages count back from now, so a wrap of the clock's low word cannot reorder them. The first ten values are the
-    // record's starts and durations in order, and the last six are its waits.
-    uint32_t values[2 * NUM_RISCS + NUM_WAITS];
-    uint32_t oldest = 0;
-    uint32_t newest = 0xFFFFFFFF;
-    volatile tt_l1_ptr RiscSlot* slot = staging()->riscs;
-    for (uint32_t risc = 0; risc < NUM_RISCS; risc++, slot++) {
-        uint32_t start = 0;
-        uint32_t duration = 0;
-        if (flags & (1u << risc)) {
-            start = now - slot->start;
-            const uint32_t end = now - slot->end;
-            duration = start - end;
-            oldest = start > oldest ? start : oldest;
-            newest = end < newest ? end : newest;
-        }
-        values[risc] = start;
-        values[NUM_RISCS + risc] = duration;
-    }
-    for (uint32_t risc = 0; risc < NUM_RISCS; risc++) {
-        values[risc] = values[risc] != 0 ? oldest - values[risc] : 0;
     }
     uint32_t fpu = 0;
     uint32_t sfpu = 0;
-    uint32_t unpack = 0;
-    uint32_t pack = 0;
-    if (flags & 8) {
-        fpu = reg_read32(FPU_BANK.count);
-        select_counter(FPU_BANK, SELECT_SFPU);
-        sfpu = reg_read32(FPU_BANK.count);
-        reg_write(FPU_BANK.control - 4, SELECT_FPU << 8);
-        unpack = reg_read32(UNPACK_BANK.count);
-        pack = reg_read32(PACK_BANK.count);
+    uint32_t unpacker = 0;
+    uint32_t packer = 0;
+    if (enables & 8) {
+        reg_write(RISCV_DEBUG_REG_PERF_CNT_FPU2, COUNTERS_STOP);
+        fpu = reg_read32(RISCV_DEBUG_REG_PERF_CNT_OUT_H_FPU);
+        reg_write(RISCV_DEBUG_REG_PERF_CNT_FPU1, SELECT_SFPU);
+        const uint32_t unpacker_now = reg_read32(RISCV_DEBUG_REG_PERF_CNT_OUT_H_TDMA_UNPACK);
+        const uint32_t packer_now = reg_read32(RISCV_DEBUG_REG_PERF_CNT_OUT_H_TDMA_PACK);
+        while (reg_read32(RISCV_DEBUG_REG_PERF_CNT_FPU1) != SELECT_SFPU);  // the output follows the selection later
+        sfpu = reg_read32(RISCV_DEBUG_REG_PERF_CNT_OUT_H_FPU);
+        reg_write(RISCV_DEBUG_REG_PERF_CNT_FPU1, SELECT_FPU);
+        // No kernel runs now, so the next op's count can start here instead of on its launch path.
+        reg_write(RISCV_DEBUG_REG_PERF_CNT_FPU2, COUNTERS_START);
+        unpacker = unpacker_now - unpacker_seen;
+        packer = packer_now - packer_seen;
+        unpacker_seen = unpacker_now;
+        packer_seen = packer_now;
     }
-#if FLIGHT_RECORDER >= 2
-    volatile tt_l1_ptr RiscSlot* riscs = staging()->riscs;
-    for (uint32_t kind = 0; kind < 3; kind++) {
-        values[2 * NUM_RISCS + BRISC_CB + kind] = flags & 1 ? riscs[0].wait[kind] : 0;
-        values[2 * NUM_RISCS + NCRISC_CB + kind] = flags & 2 ? riscs[1].wait[kind] : 0;
-    }
-#else
-    for (uint32_t kind = 0; kind < NUM_WAITS; kind++) {
-        values[2 * NUM_RISCS + kind] = 0;
-    }
-#endif
-    const uint32_t reads = noc_words(0);
-    const uint32_t writes = noc_words(1);
-    const uint32_t time_shift = shift_for(oldest - newest);
+    const uint32_t received = words_received();
+    const uint32_t sent = words_sent();
+    const uint32_t reads = received - words_seen[0];
+    const uint32_t writes = sent - words_seen[1];
+    words_seen[0] = received;
+    words_seen[1] = sent;
+
+    const uint32_t cycles = now - launch_start;
+    const uint32_t shift = shift_for(cycles);
     const uint32_t noc_shift = shift_for(reads | writes);
-    const uint32_t start_lo = now - oldest;
-    const uint32_t launched = now - launch_start;
-    uint32_t launch = launched > oldest ? (launched - oldest) >> time_shift : 0;
-    launch = launch > 0xFFFF ? 0xFFFF : launch;
-
-    volatile tt_l1_ptr Control* c = control();
-    volatile tt_l1_ptr uint32_t* record =
-        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(&staging()->records[composed & (STAGING_RECORDS - 1)]);
-    RecordWriter w{record + 1};
-    w.word(launch_program);
-    w.pair(c->trace_replays & 0xFFFF, (now_hi - (start_lo > now)) & 0xFFFF);
-    w.word(start_lo);
-    w.pair((oldest - newest) >> time_shift, flags | time_shift << TIME_SHIFT_BIT | noc_shift << NOC_SHIFT_BIT);
-    const auto pairs = [&](uint32_t first, uint32_t last) __attribute__((always_inline)) {
-        for (uint32_t i = first; i < last; i += 2) {
-            w.pair(values[i] >> time_shift, values[i + 1] >> time_shift);
-        }
+    volatile tt_l1_ptr uint32_t* out =
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(staging()->records[composed & (STAGING_RECORDS - 1)]);
+    volatile tt_l1_ptr uint32_t* const first = out;
+    uint32_t check = 0;
+    const auto word = [&](uint32_t value) __attribute__((always_inline)) {
+        *++out = value;
+        check ^= value;
     };
-    const auto byte = [&](uint32_t cycles) __attribute__((always_inline)) {
-        const uint32_t units = ((cycles >> time_shift) + 128) >> 8;
-        return units > 0xFF ? 0xFF : units;
-    };
-    pairs(0, 2 * NUM_RISCS);
-    w.pair(fpu >> time_shift, sfpu >> time_shift);
-    // The waits follow the two bytes, so each word holds one value of two neighbors.
-    w.pair(byte(unpack) | byte(pack) << 8, values[2 * NUM_RISCS] >> time_shift);
-    pairs(2 * NUM_RISCS + 1, 2 * NUM_RISCS + NUM_WAITS - 1);
-    w.pair(values[2 * NUM_RISCS + NUM_WAITS - 1] >> time_shift, reads >> noc_shift);
-    w.pair(writes >> noc_shift, launch);
+    word(launch_program);
+    word((replays & 0xFFFF) | (now_hi - (launch_start > now)) << 16);
+    word(launch_start);
+    word(cycles >> shift | (enables | shift << TIME_SHIFT_BIT | noc_shift << NOC_SHIFT_BIT) << 16);
+    word(fpu >> shift | (sfpu >> shift) << 16);
+    word(unpacker >> shift | (packer >> shift) << 16);
+    word(reads >> noc_shift | (writes >> noc_shift) << 16);
+#if FLIGHT_RECORDER >= 2
+    const volatile tt_l1_ptr KernelTimes& brisc = staging()->kernels[0];
+    const volatile tt_l1_ptr KernelTimes& ncrisc = staging()->kernels[1];
+    const uint32_t brisc_start = brisc.start;
+    const uint32_t brisc_end = brisc.end;
+    const uint32_t brisc_buffer = brisc.buffer_wait;
+    const uint32_t brisc_semaphore = brisc.semaphore_wait;
+    const uint32_t ncrisc_start = ncrisc.start;
+    const uint32_t ncrisc_end = ncrisc.end;
+    const uint32_t ncrisc_buffer = ncrisc.buffer_wait;
+    const uint32_t ncrisc_semaphore = ncrisc.semaphore_wait;
+    const uint32_t has_brisc = 0 - (enables & 1);  // a RISC without a kernel leaves an earlier op's times
+    const uint32_t has_ncrisc = 0 - (enables >> 1 & 1);
+    word(((brisc_end - brisc_start) >> shift | (brisc_buffer >> shift) << 16) & has_brisc);
+    word((brisc_semaphore >> shift & has_brisc) | ((ncrisc_end - ncrisc_start) >> shift << 16 & has_ncrisc));
+    word((ncrisc_buffer >> shift | (ncrisc_semaphore >> shift) << 16) & has_ncrisc);
+#endif
     const uint32_t sequence = composed & 0xFFFF;
-    *record = sequence | (((w.check ^ (w.check >> 16)) ^ sequence) << 16);
+    *first = sequence | (((check ^ (check >> 16)) ^ sequence) << 16);
 
-    const uint32_t end_lo = now - newest;
-    c->last_end_lo = end_lo;
-    c->last_end_hi = now_hi - (end_lo > now);
+    last_end_lo = now;
+    last_end_hi = now_hi & 0xFFFF;
     composed++;
-    c->composed = composed;
-    if (composed - pushed >= PUSH_BATCH) {
-        c->forced_pushes = c->forced_pushes + 1;
-        push();
+    idle_passes = 0;
+    busy += clock_low() - now;
+    if (composed - pushed == STAGING_RECORDS) {
+        push(REPLAY_MARKS);
     }
-    c->busy_cycles = c->busy_cycles + (clock_low() - now);
 }
 
 // Called on every pass of the loop that waits for a go message.
 inline __attribute__((always_inline)) void idle() {
-    if (composed != pushed) {
-        push();
-    }
-    volatile tt_l1_ptr Control* c = control();
-    const uint32_t ping = c->ping;
-    if (ping != c->pong && enabled()) {
-        uint32_t high;
-        uint32_t low;
-        read_clock(high, low);
-        c->pong_hi = high;
-        c->pong_lo = low;
-        c->pong = ping;
+    const uint32_t staged = composed - pushed;
+    if (staged != 0 && ++idle_passes > (staged >= PUSH_BATCH ? BATCH_PASSES : IDLE_PASSES)) {
+        push(REPLAY_MARKS);
     }
 }
 

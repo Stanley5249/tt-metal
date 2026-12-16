@@ -1831,7 +1831,7 @@ void FDMeshCommandQueue::submit_replay_buffer(
     const std::vector<SubDeviceId>& sub_device_ids,
     const MeshBuffer& buffer) {
     const auto num_sub_devices = static_cast<uint32_t>(sub_device_ids.size());
-    experimental::flight_recorder::replay_submitted(buffer.address());
+    experimental::flight_recorder::replay_submitted();
     auto& sub_device_cq_owner = cq_shared_state_->sub_device_cq_owner;
     for (auto sub_device_id : sub_device_ids) {
         auto& sub_device = sub_device_cq_owner[*sub_device_id];
@@ -1975,7 +1975,7 @@ void FDMeshCommandQueue::record_end() {
         }
         SimpleTraceAllocator allocator{ringbuffer_configs};
         allocator.allocate_trace_programs(hal, trace_nodes);
-        flight_recorder::trace_recorded(trace_nodes, ringbuffer_configs.front().size);
+        flight_recorder::trace_recorded(trace_nodes);
 
         // Each device range produces an independent trace byte stream, so reset the prefetcher
         // cache manager to give each range a clean slate.
