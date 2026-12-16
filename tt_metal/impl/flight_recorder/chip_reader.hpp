@@ -6,6 +6,7 @@
 
 #include <condition_variable>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -15,6 +16,7 @@
 
 #include "hostdev/flight_recorder.h"
 #include "impl/flight_recorder/recorder.hpp"
+#include "impl/flight_recorder/sampler.hpp"
 
 namespace tt {
 class Cluster;
@@ -66,7 +68,11 @@ private:
     // Reads the newest records of each core that are not handled yet, at most `limit`.
     void read_records(uint64_t limit);
     void read_records(Core& core, uint64_t begin, uint64_t end);
+    // Copies what the samplers wrote since the last call, at most `part` of their rings.
+    void read_samples(double part);
+    void read_condition();  // clock, power and temperature
     void copy_from_dram(void* target, uint32_t bytes, uint32_t bank, uint64_t address);
+    uint64_t recorded_bytes() const;
     void update_level(uint64_t elapsed_ns);
     // Bytes per ns that record copies get through the link to this chip.
     double link_rate() const;
@@ -82,6 +88,7 @@ private:
     uint64_t table_address_ = 0;
     uint32_t ring_records_ = 0;
     std::vector<Core> cores_;
+    std::unique_ptr<Samplers> samplers_;  // null when nothing is sampled
 
     uint32_t stretch_ = 0;
     // Ops that started earlier are left out of the stretch. A core with little work sends records late and its ring
@@ -89,7 +96,7 @@ private:
     uint64_t stretch_begin_ = 0;
     uint32_t level_ = 0;        // one slot in 2^level_ is read
     uint32_t next_replay_ = 1;  // replays before this one are finished
-    uint64_t seen_ = 0;         // telemetry_.composed at the last poll
+    uint64_t seen_bytes_ = 0;   // recorded_bytes() at the last poll
     double demand_ = 0;         // bytes that the cores record per ns
     uint64_t copied_bytes_ = 0;
     uint64_t copy_ns_ = 0;

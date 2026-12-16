@@ -24,9 +24,14 @@
 #include "impl/context/metal_context.hpp"
 #include "impl/context/metal_env_impl.hpp"
 #include "impl/flight_recorder/chip_reader.hpp"
+#include "impl/flight_recorder/sampler.hpp"
+#include "impl/kernels/kernel.hpp"
+#include "impl/program/dispatch.hpp"
 #include "impl/program/program_impl.hpp"
 #include "impl/trace/trace_node.hpp"
+#include "llrt/hal.hpp"
 #include "llrt/rtoptions.hpp"
+#include "tt_metal/jit_build/build_env_manager.hpp"
 
 namespace tt::tt_metal::flight_recorder {
 
@@ -81,7 +86,8 @@ Recorder::Recorder(const std::filesystem::path& directory, size_t buffer_bytes) 
     clocks(directory / "clocks", SMALL_FILE, 8),
     events(directory / "events", EVENT_FILE, EVENT_FILES),
     captures(directory / "captures", EVENT_FILE, EVENT_FILES),
-    telemetry(directory / "telemetry", SMALL_FILE, 8) {
+    telemetry(directory / "telemetry", SMALL_FILE, 8),
+    samples(directory / "samples", RECORD_FILE, std::max<uint32_t>(buffer_bytes / RECORD_FILE, 2)) {
     TT_FATAL(definitions_ >= 0, "The flight recorder cannot write to {}", directory.string());
 }
 
@@ -142,9 +148,61 @@ void buffer_event(
         event, {static_cast<uint64_t>(type), address, size, reinterpret_cast<uintptr_t>(allocator)});
 }
 
-void trace_recorded(const std::vector<TraceNode*>& nodes) {
+namespace {
+
+// A sampled program counter minus `address` is an offset into the code of the ELF file.
+void define_code(IDevice& device, const TraceNode& node) {
+    auto& metal = MetalContext::instance();
+    const uint32_t tensix = metal.hal().get_programmable_core_type_index(HalProgrammableCoreType::TENSIX);
+    if (node.dispatch_metadata.binary_kernel_config_addrs.size() <= tensix) {
+        return;
+    }
+    const uint32_t base = node.dispatch_metadata.binary_kernel_config_addrs[tensix].addr -
+                          node.program->get_program_config(tensix).kernel_text_offset;
+    const JitBuildEnv& build = metal.build_env_manager().get_device_build_env(device.build_id()).build_env;
+    for (const auto& group : node.program->get_kernel_groups(tensix)) {
+        const auto sizes = group->launch_msg.view().kernel_config().kernel_text_size();
+        std::string code;
+        for (const KernelHandle handle : group->kernel_ids) {
+            const std::vector<std::string> files =
+                node.program->get_kernel(program_dispatch::get_device_local_kernel_handle(handle))
+                    ->elf_paths_by_processor_index(device, build.get_out_kernel_root_path());
+            for (size_t risc = 0; risc < files.size(); risc++) {
+                if (!files[risc].empty()) {
+                    code += fmt::format(
+                        R"({}{{"risc":{},"address":{},"size":{},"elf":"{}"}})",
+                        code.empty() ? "" : ",",
+                        risc,
+                        base + group->kernel_text_offsets[risc],
+                        static_cast<uint32_t>(sizes[risc]),
+                        files[risc]);
+                }
+            }
+        }
+        for (const CoreRange& range : group->core_ranges.ranges()) {
+            Recorder::get()->define(fmt::format(
+                R"({{"kind":"code","program":{},"area":[{},{},{},{}],"code":[{}]}})",
+                node.program_runtime_id,
+                range.start_coord.x,
+                range.start_coord.y,
+                range.end_coord.x,
+                range.end_coord.y,
+                code));
+        }
+    }
+}
+
+}  // namespace
+
+void trace_recorded(IDevice& device, const std::vector<TraceNode*>& nodes) {
     if (level() == 0) {
         return;
+    }
+    if (is_sampled("pc")) {
+        // Readers need the compiler's addr2line.
+        const JitBuildEnv& build =
+            MetalContext::instance().build_env_manager().get_device_build_env(device.build_id()).build_env;
+        Recorder::get()->define(nlohmann::json{{"kind", "compiler"}, {"path", build.get_gpp()}}.dump());
     }
     for (const TraceNode* node : nodes) {
         const auto& dispatch = node->dispatch_metadata;
@@ -154,6 +212,9 @@ void trace_recorded(const std::vector<TraceNode*>& nodes) {
             sent += node->program->get_program_config(core_type).kernel_text_size;
         }
         experimental::flight_recorder::instant("trace.launch", {node->program_runtime_id, sent});
+        if (is_sampled("pc")) {
+            define_code(device, *node);
+        }
     }
 }
 

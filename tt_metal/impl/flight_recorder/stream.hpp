@@ -22,6 +22,7 @@
 #include <string_view>
 
 #include "hostdev/flight_recorder.h"
+#include "hostdev/flight_sampler.h"
 
 namespace tt::tt_metal::flight_recorder {
 
@@ -91,7 +92,18 @@ struct EventRow {
     static constexpr std::string_view COLUMNS = "start_ns:8 end_ns:8 args:4*8 thread:4 name:4 text:4 reserved:4";
 };
 
-// What one chip and its reader did so far.
+// One tick of a register sampler. The {"kind": "probe"} lines of the definitions say what each value is.
+struct SampledRow {
+    uint32_t opening;
+    uint32_t chip;
+    uint32_t sampler;
+    ::flight_recorder::SampleRow sample;
+    static constexpr std::string_view COLUMNS =
+        "opening:4 chip:4 sampler:4 index:4 page:2 worker_cycles:2 begin_lo:4 begin_hi:4 worker_lo:4 worker_hi:4 "
+        "cycles:4 check:4 value:64*4";
+};
+
+// What one chip and its reader did so far, and the chip's condition.
 struct TelemetryRow {
     uint64_t time_ns;
     uint64_t composed;     // records the cores wrote
@@ -100,10 +112,19 @@ struct TelemetryRow {
     uint64_t invalid;      // failed the sequence or check test
     uint64_t read_ns;      // host time spent in device reads
     uint64_t busy_cycles;  // core time spent recording, summed over cores
+    uint64_t samples_read;
+    uint64_t samples_lost;  // chosen, but overwritten first or damaged
+    uint32_t aiclk_mhz;     // the rest is the latest report of the chip's firmware, or 0
+    uint32_t power_w;
+    uint32_t current_a;
+    uint32_t core_mv;
+    uint32_t asic_mc;    // temperature in thousandths of a degree
+    uint32_t throttler;  // Wormhole's THROTTLER word
     uint32_t opening;
     uint32_t chip;
     static constexpr std::string_view COLUMNS =
-        "time_ns:8 composed:8 read:8 overwritten:8 invalid:8 read_ns:8 busy_cycles:8 opening:4 chip:4";
+        "time_ns:8 composed:8 read:8 overwritten:8 invalid:8 read_ns:8 busy_cycles:8 samples_read:8 "
+        "samples_lost:8 aiclk_mhz:4 power_w:4 current_a:4 core_mv:4 asic_mc:4 throttler:4 opening:4 chip:4";
 };
 
 class StreamWriter {

@@ -23,6 +23,8 @@
 #include "impl/context/metal_env_impl.hpp"
 #include "llrt/hal.hpp"
 #include "llrt/tt_cluster.hpp"
+#include <tt-umd/firmware/firmware_info_provider.hpp>
+#include <tt-umd/types/wormhole_telemetry.hpp>
 
 namespace tt::tt_metal::flight_recorder {
 
@@ -38,8 +40,9 @@ constexpr uint64_t CLOCK_NS = 5'000'000;
 constexpr uint64_t SLOT_NS = 50'000'000;
 constexpr uint64_t QUIET_NS = 2'000'000'000;
 constexpr uint64_t TAIL_RECORDS = 2048;  // of each core; the tails of all chips must fit in the record stream's files
-constexpr double UNKNOWN_LINK_RATE = 0.01;  // bytes per ns, as through Ethernet
-constexpr double LINK_SHARE = 2.0 / 3;      // leave time for polls, clock readings and a faster workload
+constexpr double PCIE_RATE = 1;          // bytes per ns, a guess until the first copy
+constexpr double ETHERNET_RATE = 0.01;   // the same for a chip that answers through another one
+constexpr double LINK_SHARE = 2.0 / 3;   // leave time for polls, clock readings and a faster workload
 
 // The live halves of a Tensix wall clock, as seen over the NoC.
 constexpr uint64_t CLOCK_LOW_ADDRESS = 0xFFB121F0;
@@ -91,17 +94,22 @@ ChipReader::ChipReader(Recorder& recorder, MetalEnvImpl& env, Device& device, ui
                                 .offset_of<dev_msgs::mailboxes_t>(dev_msgs::mailboxes_t::Field::subordinate_sync);
     telemetry_.opening = opening_;
     telemetry_.chip = static_cast<uint32_t>(chip_);
-    enable_cores(
-        device, hal.get_dev_addr(HalDramMemAddrType::PROFILER), hal.get_dev_size(HalDramMemAddrType::PROFILER));
-    recorder.define(
-        fmt::format(
-            R"({{"kind":"chip","time_ns":{},"opening":{},"chip":{},"cores":{},"ring_records":{},"aiclk_mhz":{}}})",
-            now_ns(),
-            opening_,
-            chip_,
-            cores_.size(),
-            ring_records_,
-            cluster_.get_device_aiclk(chip_)));
+    const uint64_t region = hal.get_dev_addr(HalDramMemAddrType::PROFILER);
+    const uint64_t region_bytes = hal.get_dev_size(HalDramMemAddrType::PROFILER);
+    const uint64_t sample_bytes = is_sampling() ? SAMPLE_RING_BYTES : 0;
+    TT_FATAL(region_bytes > sample_bytes, "Sampling needs a DRAM profiler region above {} bytes", sample_bytes);
+    enable_cores(device, region, region_bytes - sample_bytes);
+    recorder.define(fmt::format(
+        R"({{"kind":"chip","time_ns":{},"opening":{},"chip":{},"cores":{},"ring_records":{},"aiclk_mhz":{}}})",
+        now_ns(),
+        opening_,
+        chip_,
+        cores_.size(),
+        ring_records_,
+        cluster_.get_device_aiclk(chip_)));
+    if (sample_bytes != 0) {
+        samplers_ = std::make_unique<Samplers>(recorder, env, device, opening, region + region_bytes);
+    }
     thread_ = std::thread([this] { run(); });
 }
 
@@ -143,12 +151,11 @@ void ChipReader::enable_cores(Device& device, uint64_t region, uint64_t region_b
 
     for (uint32_t index = 0; index < count; index++) {
         const CoreCoord logical{index % grid.x, index / grid.x};
-        const Core& core = cores_.emplace_back(
-            Core{
-                .logical = logical,
-                .virtual_core = device.virtual_core_from_logical_core(logical, CoreType::WORKER),
-                .bank = index % banks,
-                .address = region + table_bytes + (uint64_t{index / banks} * ring_records_ * record_bytes_)});
+        const Core& core = cores_.emplace_back(Core{
+            .logical = logical,
+            .virtual_core = device.virtual_core_from_logical_core(logical, CoreType::WORKER),
+            .bank = index % banks,
+            .address = region + table_bytes + (uint64_t{index / banks} * ring_records_ * record_bytes_)});
         const Control control{
             .enabled = ::flight_recorder::ENABLED,
             .ring_mask = ring_records_ - 1,
@@ -173,6 +180,7 @@ void ChipReader::run() {
     uint64_t slot = 0;
     uint64_t polled_ns = now_ns();
     uint64_t active_ns = polled_ns;  // when a core last finished an op
+    uint64_t composed = 0;
     bool reading = false;
     bool quiet = false;
     for (bool closing = false; !closing;) {
@@ -187,7 +195,8 @@ void ChipReader::run() {
         slot = now_ns() / SLOT_NS;
         poll();
         const uint64_t now = now_ns();
-        if (telemetry_.composed != seen_) {
+        if (telemetry_.composed != composed) {
+            composed = telemetry_.composed;
             active_ns = now;
             quiet = false;
         }
@@ -196,7 +205,9 @@ void ChipReader::run() {
         finish_replays(closing);
         if (reading) {
             // What the link cannot carry before the cores overwrite it would also cost the next slots their time.
-            read_records(static_cast<uint64_t>(ring_records_ * 0.9 / (1 + demand_ / link_rate())));
+            const double part = 0.9 / (1 + demand_ / link_rate());
+            read_records(static_cast<uint64_t>(ring_records_ * part));
+            read_samples(part);
         }
         if (closing || (!quiet && now - active_ns > QUIET_NS && telemetry_.composed != 0)) {
             // What ran last explains a hang best, and an idle chip has time to send it.
@@ -213,7 +224,11 @@ void ChipReader::run() {
             for (Core& core : cores_) {
                 core.next = core.pushed;
             }
+            if (samplers_ != nullptr) {
+                samplers_->skip();
+            }
         }
+        read_condition();
         telemetry_.time_ns = now;
         recorder_.telemetry.append(telemetry_);
         for (StreamWriter* stream : recorder_.streams) {
@@ -240,6 +255,9 @@ uint64_t ChipReader::sample_clock() {
     } while (read(CLOCK_HIGH_ADDRESS) != high);
     row.cycles = join(high, low);
     recorder_.clocks.append(row);
+    if (samplers_ != nullptr) {
+        samplers_->keep_alive();
+    }
     clock_read_ns_ = row.after_ns;
     return row.cycles;
 }
@@ -273,6 +291,9 @@ void ChipReader::poll() {
         core.replay = std::max(core.replay, entry.replay);
         core.busy = entry.busy;
         core.last_end = join(entry.end_hi, entry.end_lo);
+    }
+    if (samplers_ != nullptr) {
+        samplers_->poll();
     }
     telemetry_.read_ns += now_ns() - start;
 }
@@ -327,9 +348,13 @@ void ChipReader::finish_replays(bool closing) {
     }
 }
 
+uint64_t ChipReader::recorded_bytes() const {
+    return telemetry_.composed * record_bytes_ + (samplers_ != nullptr ? samplers_->written_bytes() : 0);
+}
+
 void ChipReader::update_level(uint64_t elapsed_ns) {
-    const uint64_t bytes = (telemetry_.composed - seen_) * record_bytes_;
-    seen_ = telemetry_.composed;
+    const uint64_t bytes = recorded_bytes() - seen_bytes_;
+    seen_bytes_ += bytes;
     demand_ += (static_cast<double>(bytes) / static_cast<double>(elapsed_ns) - demand_) * 0.2;
     double supply = static_cast<double>(recorder_.bytes_per_second) * 1e-9;
     if (recorder_.halving_bytes != 0) {
@@ -344,7 +369,10 @@ void ChipReader::update_level(uint64_t elapsed_ns) {
 }
 
 double ChipReader::link_rate() const {
-    return copied_bytes_ > 0 ? static_cast<double>(copied_bytes_) / copy_ns_ : UNKNOWN_LINK_RATE;
+    if (copied_bytes_ > 0) {
+        return static_cast<double>(copied_bytes_) / copy_ns_;
+    }
+    return cluster_.get_associated_mmio_device(chip_) == chip_ ? PCIE_RATE : ETHERNET_RATE;
 }
 
 void ChipReader::copy_from_dram(void* target, uint32_t bytes, uint32_t bank, uint64_t address) {
@@ -354,6 +382,39 @@ void ChipReader::copy_from_dram(void* target, uint32_t bytes, uint32_t bank, uin
     copied_bytes_ += bytes;
     copy_ns_ += elapsed;
     telemetry_.read_ns += elapsed;
+}
+
+void ChipReader::read_samples(double part) {
+    constexpr uint32_t PIECE_BYTES = 256 << 10;
+    if (samplers_ == nullptr) {
+        return;
+    }
+    samplers_->keep_latest(part);
+    for (Samplers::Piece piece = samplers_->next(PIECE_BYTES); piece.rows != 0; piece = samplers_->next(PIECE_BYTES)) {
+        copy_.resize(piece.rows * sizeof(::flight_recorder::SampleRow));
+        copy_from_dram(copy_.data(), static_cast<uint32_t>(copy_.size()), piece.bank, piece.address);
+        samplers_->take(piece, copy_.data(), telemetry_);
+        if (now_ns() - clock_read_ns_ > CLOCK_NS) {
+            sample_clock();
+        }
+    }
+}
+
+void ChipReader::read_condition() {
+    auto* device = cluster_.get_driver()->get_chip(chip_)->get_tt_device();
+    auto* firmware = device != nullptr ? device->get_firmware_info_provider() : nullptr;
+    if (firmware == nullptr) {
+        return;
+    }
+    telemetry_.aiclk_mhz = firmware->get_aiclk().value_or(0);
+    telemetry_.power_w = firmware->get_tdp().value_or(0);
+    telemetry_.current_a = firmware->get_tdc().value_or(0);
+    telemetry_.core_mv = firmware->get_vcore().value_or(0);
+    telemetry_.asic_mc = static_cast<uint32_t>(firmware->get_asic_temperature().value_or(0) * 1000);
+    if (cluster_.arch() == tt::ARCH::WORMHOLE_B0) {
+        telemetry_.throttler =
+            device->get_firmware_telemetry_reader()->read_entry(tt::umd::wormhole::LegacyTelemetryTag::THROTTLER);
+    }
 }
 
 void ChipReader::read_records(uint64_t limit) {
