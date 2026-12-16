@@ -132,21 +132,31 @@ The flight recorder replaces zone markers when you want to watch a whole workloa
 | --- | --- |
 | `<stream>.<number>` | Rows of one kind, such as op records, trace replays or host events. The header of each file names its columns as a numpy dtype. |
 | `definitions.jsonl` | Names of ops, traces and events, and the settings of each opened chip. |
-| `settings` | The read budget and the sampling period. A reader may change them while the process runs. |
 
 A stream is a series of files that only grow. A reader may copy rows at any time, also after the process crashed, and deletes the files it has finished. Without a reader, the process deletes its oldest files to stay inside the buffer size. `stream.hpp` and `hostdev/flight_recorder.h` define the rows.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `TT_METAL_FLIGHT_RECORDER_LEVEL` | 1 | 1 records op times, engine counters and NoC words. 2 also times every blocking wait in data movement kernels. |
-| `TT_METAL_FLIGHT_RECORDER_MBPS` | 32 | Bytes per second that the host may read from each chip, in MB. 0 pauses reads. |
-| `TT_METAL_FLIGHT_RECORDER_REPLAY_PERIOD` | 1 | Read one of this many replays of each trace, chosen at random. |
+| `TT_METAL_FLIGHT_RECORDER_LEVEL` | 1 | 1 records op times, engine counters and NoC words. 2 also times every blocking wait in data movement kernels. 3 also keeps the marks that kernels set. |
+| `TT_METAL_FLIGHT_RECORDER_MBPS` | 4 | Bytes per second that the host may read from each chip, in MB. |
+| `TT_METAL_FLIGHT_RECORDER_HALVING_MB` | 0 | Halve that rate each time this many MB have been read, so a long run fits on a disk. 0 keeps the rate. |
 | `TT_METAL_FLIGHT_RECORDER_BUFFER_MB` | 64 | Most bytes that the files of a process hold. |
-| `TT_METAL_FLIGHT_RECORDER_POLL_US` | 100000 | Longest time between polls of a chip. It polls sooner when replays come fast. |
 
-Every core writes one record per op into a ring in DRAM, and a mark per trace replay into L1. BRISC firmware does this after it has reported that the core is done, so a record delays only the next launch on that core. The device never waits for the host. The host reads the marks of every replay and the records of whole replays inside its budget, and a row per replay says why its records were read or not. Both chips read the same replays.
+Every core writes one record per op into a ring in DRAM, and a mark per trace replay into L1. BRISC firmware does this after it has reported that the core is done, so a record delays only the next launch on that core. The device never waits for the host. The host reads the marks of every replay, so every step has a time. It reads the records of random slots of 50 ms, as many as the rate allows, and both chips use the same slots.
 
-Level 2 makes data movement kernels larger. Binaries that no longer fit in the kernel config ring in L1 are sent again before each launch, which can cost more than the waits being measured. The `trace.launch` events show the bytes sent again for each op.
+A record starts when the dispatcher lets the op run. A core loads its next op while the one before still runs on other cores, so the launch message arrives too early to time anything. The stall report follows the same rule and names the op that hangs, not the ops that wait behind it.
+
+At level 3 a kernel on any RISC can set ten values per core and op, numbered 0 to 9. Below level 3 both macros compile to nothing.
+
+```cpp
+{
+    FLIGHT_SPAN(0);  // adds the time until the end of this block
+    cb_wait_front(CB_WEIGHTS, 1);
+}
+FLIGHT_POINT(1);  // keeps the time since the op began, the last one if it runs again
+```
+
+Decoding Gemma 4 from a trace on an N300, level 1 made a step 0.14% longer, level 2 0.78% and level 3 0.96%. Level 2 and 3 make kernels larger. Binaries that no longer fit in the kernel config ring in L1 are sent again before each launch, which can cost more than the waits being measured. The `trace.launch` events show the bytes sent again for each op.
 
 The recorder uses the L1 and DRAM buffers of the marker profiler, so one process can run only one of them. It covers Tensix worker cores and leaves out Ethernet and dispatch cores.
 
