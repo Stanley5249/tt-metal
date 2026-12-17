@@ -128,6 +128,7 @@ set(IMPL_SRC
     ${CMAKE_CURRENT_SOURCE_DIR}/profiler/profiler_analysis.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/profiler/profiler_state_manager.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/flight_recorder/chip_reader.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/flight_recorder/load.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/flight_recorder/recorder.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/flight_recorder/sampler.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/flight_recorder/stream.cpp

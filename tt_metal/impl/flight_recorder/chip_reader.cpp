@@ -50,10 +50,6 @@ constexpr size_t USUAL_REPLAYS = 32;     // whose median says how long a replay 
 constexpr size_t FEWEST_REPLAYS = 8;     // before any can be slow
 constexpr double SLOW_CREDIT_S = 0.5;    // seconds of the byte budget that slow replays may use at once
 
-// The live halves of a Tensix wall clock, as seen over the NoC.
-constexpr uint64_t CLOCK_LOW_ADDRESS = 0xFFB121F0;
-constexpr uint64_t CLOCK_HIGH_ADDRESS = 0xFFB121F4;
-
 // Whether the XOR of all words, folded to `Word`, is zero.
 template <typename Word>
 bool is_intact(const std::byte* data, size_t bytes) {
@@ -113,8 +109,18 @@ ChipReader::ChipReader(Recorder& recorder, MetalEnvImpl& env, Device& device, ui
         cores_.size(),
         ring_records_,
         cluster_.get_device_aiclk(chip_)));
+    std::vector<CoreCoord> idle = is_sampling() || load_mb() > 0 ? idle_ethernet_cores(device) : std::vector<CoreCoord>{};
+    std::vector<CoreCoord> loading;
+    if (load_mb() > 0) {
+        const size_t count = std::min(LOADERS, idle.size() - std::min(idle.size(), sample_bytes != 0 ? SPARED : 0));
+        loading.assign(idle.end() - count, idle.end());
+        idle.resize(idle.size() - count);
+    }
     if (sample_bytes != 0) {
-        samplers_ = std::make_unique<Samplers>(recorder, env, device, opening, region + region_bytes);
+        samplers_ = std::make_unique<Samplers>(recorder, env, device, opening, idle, loading, region + region_bytes);
+    }
+    if (load_mb() > 0) {
+        loaders_ = std::make_unique<Loaders>(recorder, env, device, opening, loading, region, region_bytes);
     }
     thread_ = std::thread([this] { run(); });
 }
@@ -263,6 +269,9 @@ uint64_t ChipReader::sample_clock() {
     recorder_.clocks.append(row);
     if (samplers_ != nullptr) {
         samplers_->keep_alive();
+    }
+    if (loaders_ != nullptr) {
+        loaders_->keep_alive();
     }
     clock_read_ns_ = row.after_ns;
     return row.cycles;

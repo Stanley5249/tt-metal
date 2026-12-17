@@ -46,8 +46,6 @@ using ::flight_recorder::SampleTarget;
 namespace {
 
 constexpr auto STOP_PATIENCE = std::chrono::milliseconds(500);
-constexpr uint64_t CLOCK_LOW_ADDRESS = 0xFFB121F0;  // the live halves of a Tensix wall clock
-constexpr uint64_t CLOCK_HIGH_ADDRESS = 0xFFB121F4;
 
 // Wormhole registers, all read over NoC 0 unless a comment says otherwise. Each tile has one NoC interface (NIU) per
 // NoC, and each NIU counts 32-byte words since reset.
@@ -81,15 +79,6 @@ struct Risc {
 };
 constexpr std::array RISCS{
     Risc{"pc.brisc", 10}, Risc{"pc.ncrisc", 24}, Risc{"pc.trisc0", 12}, Risc{"pc.trisc1", 14}, Risc{"pc.trisc2", 16}};
-
-SampleTarget target(const CoreCoord& tile, uint64_t address, uint32_t noc = 0) {
-    constexpr uint32_t X_SHIFT = 4;  // an address has 36 bits, and a coordinate 6
-    constexpr uint32_t Y_SHIFT = 10;
-    return {
-        .low = static_cast<uint32_t>(address),
-        .high = static_cast<uint32_t>(address >> 32) | static_cast<uint32_t>(tile.x) << X_SHIFT |
-                static_cast<uint32_t>(tile.y) << Y_SHIFT | (noc != 0 ? SAMPLE_NOC_BIT : 0)};
-}
 
 std::vector<std::string> split(std::string_view text) {
     std::vector<std::string> parts;
@@ -127,11 +116,20 @@ void add_pages(std::vector<ProbeGroup>& groups, const std::vector<Probe>& probes
 
 }  // namespace
 
+SampleTarget sample_target(const CoreCoord& tile, uint64_t address, uint32_t noc) {
+    constexpr uint32_t X_SHIFT = 4;  // an address has 36 bits, and a coordinate 6
+    constexpr uint32_t Y_SHIFT = 10;
+    return {
+        .low = static_cast<uint32_t>(address),
+        .high = static_cast<uint32_t>(address >> 32) | static_cast<uint32_t>(tile.x) << X_SHIFT |
+                static_cast<uint32_t>(tile.y) << Y_SHIFT | (noc != 0 ? SAMPLE_NOC_BIT : 0)};
+}
+
 bool is_sampling() { return level() != 0 && !names().empty(); }
 
 bool is_sampled(std::string_view name) { return level() != 0 && std::ranges::find(names(), name) != names().end(); }
 
-std::vector<ProbeGroup> Samplers::groups(Device& device) const {
+std::vector<ProbeGroup> Samplers::groups(Device& device, const std::vector<CoreCoord>& loaders) const {
     const metal_SocDescriptor& soc = cluster_.get_soc_desc(chip_);
     const auto tiles = [&](CoreType type) { return soc.get_cores(type, CoordSystem::NOC0); };
     const CoreCoord grid = soc.grid_size;
@@ -187,7 +185,7 @@ std::vector<ProbeGroup> Samplers::groups(Device& device) const {
                         const CoreCoord tile{core.x, core.y};
                         const Probe probe{
                             .metric = fmt::format("dram.{}", counter.name),
-                            .target = target(quiet(tile, 0), dram_niu(tile, noc) + COUNTERS + counter.index * 4),
+                            .target = sample_target(quiet(tile, 0), dram_niu(tile, noc) + COUNTERS + counter.index * 4),
                             .noc = noc,
                             .tile = tile,
                             .bank = bank_of(tile, noc)};
@@ -204,7 +202,7 @@ std::vector<ProbeGroup> Samplers::groups(Device& device) const {
                     const auto add = [&](const Counter& counter) {
                         probes.push_back(
                             {.metric = fmt::format("pcie.{}", counter.name),
-                             .target = target(at, OWN_NIU + COUNTERS + counter.index * 4, noc),
+                             .target = sample_target(at, OWN_NIU + COUNTERS + counter.index * 4, noc),
                              .noc = noc,
                              .tile = {tile.x, tile.y}});
                     };
@@ -218,7 +216,7 @@ std::vector<ProbeGroup> Samplers::groups(Device& device) const {
                 const auto add = [&](const Counter& counter) {
                     for_workers([&](Probe probe, const CoreCoord& logical) {
                         probe.metric = fmt::format("core.{}", counter.name);
-                        probe.target = target(
+                        probe.target = sample_target(
                             device.virtual_core_from_logical_core(logical, CoreType::WORKER),
                             NIU[noc] + COUNTERS + counter.index * 4);
                         probe.noc = noc;
@@ -227,6 +225,20 @@ std::vector<ProbeGroup> Samplers::groups(Device& device) const {
                 };
                 std::ranges::for_each(SERVED, add);
                 std::ranges::for_each(INITIATED, add);
+            }
+            add_pages(result, probes);
+        } else if (name == "load") {
+            for (uint8_t noc = 0; noc < NIU.size(); noc++) {
+                for (const CoreCoord& logical : loaders) {
+                    probes.push_back(
+                        {.metric = "load.out_read",
+                         .target = sample_target(
+                             device.virtual_core_from_logical_core(logical, CoreType::ETH),
+                             NIU[noc] + COUNTERS + INITIATED[0].index * 4),
+                         .noc = noc,
+                         .tile = soc.get_physical_ethernet_core_from_logical(logical),
+                         .channel = static_cast<int>(logical.y)});
+                }
             }
             add_pages(result, probes);
         } else if (name == "eth") {
@@ -243,7 +255,7 @@ std::vector<ProbeGroup> Samplers::groups(Device& device) const {
                     for (const auto& [metric, address] : REGISTERS) {
                         probes.push_back(
                             {.metric = fmt::format("{}{}", metric, queue),
-                             .target = target(virtual_core, address + queue * QUEUE_STRIDE),
+                             .target = sample_target(virtual_core, address + queue * QUEUE_STRIDE),
                              .tile = tile,
                              .channel = static_cast<int>(logical.y)});
                     }
@@ -258,7 +270,7 @@ std::vector<ProbeGroup> Samplers::groups(Device& device) const {
                     const CoreCoord at =
                         carrier == 0 ? through : CoreCoord{grid.x - 1 - through.x, grid.y - 1 - through.y};
                     probes.push_back(
-                        {.metric = "noc.x", .target = target(at, niu + ROUTER_X, carrier), .noc = noc, .tile = tile});
+                        {.metric = "noc.x", .target = sample_target(at, niu + ROUTER_X, carrier), .noc = noc, .tile = tile});
                 };
             std::vector<tt::umd::CoreCoord> tensix = tiles(CoreType::TENSIX);
             std::ranges::copy(soc.get_harvested_cores(CoreType::TENSIX, CoordSystem::NOC0), std::back_inserter(tensix));
@@ -298,7 +310,7 @@ std::vector<ProbeGroup> Samplers::groups(Device& device) const {
                 SAMPLE_VALUES);
             for (const Risc& risc : RISCS) {
                 ProbePage& page = group.emplace_back();
-                const SampleTarget end = target(last, DEBUG_SELECT);
+                const SampleTarget end = sample_target(last, DEBUG_SELECT);
                 constexpr uint32_t START_X_SHIFT = 16;  // a multicast address holds the first corner above the last
                 constexpr uint32_t START_Y_SHIFT = 22;
                 page.select = {
@@ -310,19 +322,39 @@ std::vector<ProbeGroup> Samplers::groups(Device& device) const {
                 for_workers([&](Probe probe, const CoreCoord& logical) {
                     probe.metric = risc.name;
                     probe.target =
-                        target(device.virtual_core_from_logical_core(logical, CoreType::WORKER), DEBUG_VALUE);
+                        sample_target(device.virtual_core_from_logical_core(logical, CoreType::WORKER), DEBUG_VALUE);
                     page.probes.push_back(probe);
                 });
             }
             result.push_back(std::move(group));
         } else {
-            TT_THROW("TT_METAL_FLIGHT_RECORDER_SAMPLE knows dram, pcie, core, eth, noc and pc, not {}", name);
+            TT_THROW("TT_METAL_FLIGHT_RECORDER_SAMPLE knows dram, pcie, core, eth, noc, pc and load, not {}", name);
         }
     }
     return result;
 }
 
-Samplers::Samplers(Recorder& recorder, MetalEnvImpl& env, Device& device, uint8_t opening, uint64_t region_end) :
+std::vector<CoreCoord> idle_ethernet_cores(Device& device) {
+    std::unordered_set<CoreCoord> idle = device.get_inactive_ethernet_cores();
+    auto& dispatch = MetalContext::instance().get_dispatch_core_manager();
+    if (dispatch.get_dispatch_core_type() == CoreType::ETH) {
+        for (const CoreCoord& core : dispatch.get_all_logical_dispatch_cores(device.id())) {
+            idle.erase(core);
+        }
+    }
+    std::vector<CoreCoord> cores(idle.begin(), idle.end());
+    std::ranges::sort(cores, {}, [](const CoreCoord& core) { return std::pair(core.y, core.x); });
+    return cores;
+}
+
+Samplers::Samplers(
+    Recorder& recorder,
+    MetalEnvImpl& env,
+    Device& device,
+    uint8_t opening,
+    const std::vector<CoreCoord>& cores,
+    const std::vector<CoreCoord>& loaders,
+    uint64_t region_end) :
     recorder_(recorder),
     cluster_(env.get_cluster()),
     chip_(device.id()),
@@ -333,20 +365,10 @@ Samplers::Samplers(Recorder& recorder, MetalEnvImpl& env, Device& device, uint8_
     const auto& hal = env.get_hal();
     memory_ = hal.get_dev_addr(HalProgrammableCoreType::IDLE_ETH, HalL1MemAddrType::UNRESERVED);
     memory_ = (memory_ + 31) / 32 * 32;
-
-    std::unordered_set<CoreCoord> idle = device.get_inactive_ethernet_cores();
-    auto& dispatch = MetalContext::instance().get_dispatch_core_manager();
-    if (dispatch.get_dispatch_core_type() == CoreType::ETH) {
-        for (const CoreCoord& core : dispatch.get_all_logical_dispatch_cores(chip_)) {
-            idle.erase(core);
-        }
-    }
-    std::vector<CoreCoord> cores(idle.begin(), idle.end());
-    std::ranges::sort(cores, {}, [](const CoreCoord& core) { return std::pair(core.y, core.x); });
     const size_t most = std::min<size_t>(cores.size(), device.num_dram_channels());
 
     // Give each group to the sampler with the shortest list, the longest groups first.
-    std::vector<ProbeGroup> all = groups(device);
+    std::vector<ProbeGroup> all = groups(device, loaders);
     std::ranges::stable_sort(all, std::greater{}, &ProbeGroup::size);
     std::vector<ProbeGroup> lists(std::min(most, all.size()));
     TT_FATAL(!lists.empty(), "The flight recorder found no idle Ethernet core on chip {} to sample from", chip_);
@@ -373,7 +395,7 @@ void Samplers::launch(Device& device, const CoreCoord& core, const ProbeGroup& p
     sampler.bank = static_cast<uint32_t>(samplers_.size() - 1);
 
     const metal_SocDescriptor& soc = cluster_.get_soc_desc(chip_);
-    const SampleTarget ring = target(
+    const SampleTarget ring = sample_target(
         soc.get_preferred_worker_core_for_dram_view(static_cast<int>(sampler.bank), 0),
         ring_address_ + soc.get_address_offset(static_cast<int>(sampler.bank)));
     auto control = std::make_unique<SamplerControl>();
@@ -383,8 +405,8 @@ void Samplers::launch(Device& device, const CoreCoord& core, const ProbeGroup& p
     control->ring_high = ring.high;
     control->ring_blocks = ring_blocks_;
     const CoreCoord worker = device.virtual_core_from_logical_core({0, 0}, CoreType::WORKER);
-    control->worker_clock[0] = target(worker, CLOCK_LOW_ADDRESS);
-    control->worker_clock[1] = target(worker, CLOCK_HIGH_ADDRESS);
+    control->worker_clock[0] = sample_target(worker, CLOCK_LOW_ADDRESS);
+    control->worker_clock[1] = sample_target(worker, CLOCK_HIGH_ADDRESS);
     for (size_t page = 0; page < pages.size(); page++) {
         control->counts[page] = static_cast<uint32_t>(pages[page].probes.size());
         sampler.counts.push_back(control->counts[page]);

@@ -13,6 +13,7 @@
 //   eth    words that each chip-to-chip link sent, received and sent again
 //   noc    which virtual channels of each router's outgoing links are held and blocked
 //   pc     the program counter of each RISC of each worker core
+//   load   words that the loaders (load.hpp) read
 //
 // TT_METAL_FLIGHT_RECORDER_SAMPLE_NS is the time between two ticks of one sampler (default 10000).
 
@@ -62,6 +63,15 @@ private:
 bool is_sampling();
 bool is_sampled(std::string_view name);
 
+// The live halves of a Tensix wall clock.
+constexpr uint64_t CLOCK_LOW_ADDRESS = 0xFFB121F0;
+constexpr uint64_t CLOCK_HIGH_ADDRESS = 0xFFB121F4;
+
+::flight_recorder::SampleTarget sample_target(const CoreCoord& tile, uint64_t address, uint32_t noc = 0);
+
+// Ethernet cores that nothing else uses. The samplers take the first ones and the loaders the last ones.
+std::vector<CoreCoord> idle_ethernet_cores(Device& device);
+
 // One register, and what it stands for.
 struct Probe {
     std::string metric;
@@ -86,7 +96,14 @@ class Samplers {
 public:
     // Launches one kernel on each Ethernet core that it needs, and writes a definition for every register. The rings
     // take the last SAMPLE_RING_BYTES of the region in each bank.
-    Samplers(Recorder& recorder, MetalEnvImpl& env, Device& device, uint8_t opening, uint64_t region_end);
+    Samplers(
+        Recorder& recorder,
+        MetalEnvImpl& env,
+        Device& device,
+        uint8_t opening,
+        const std::vector<CoreCoord>& cores,
+        const std::vector<CoreCoord>& loaders,
+        uint64_t region_end);
     // Stops the kernels, for a bounded time.
     ~Samplers();
     Samplers(const Samplers&) = delete;
@@ -137,7 +154,7 @@ private:
 
     uint64_t start_of(size_t sampler, uint64_t block) const;  // in the workers' cycles, or 0 when it is gone
 
-    std::vector<ProbeGroup> groups(Device& device) const;
+    std::vector<ProbeGroup> groups(Device& device, const std::vector<CoreCoord>& loaders) const;
     void launch(Device& device, const CoreCoord& core, const ProbeGroup& pages, uint32_t period);
     void define(size_t sampler, const ProbeGroup& pages, uint32_t period) const;
 

@@ -17,6 +17,7 @@
 #include <tt-umd/types/cluster_descriptor_types.hpp>
 
 #include "hostdev/flight_recorder.h"
+#include "impl/flight_recorder/load.hpp"
 #include "impl/flight_recorder/recorder.hpp"
 #include "impl/flight_recorder/sampler.hpp"
 
@@ -102,6 +103,7 @@ private:
     uint32_t ring_records_ = 0;
     std::vector<Core> cores_;
     std::unique_ptr<Samplers> samplers_;  // null when nothing is sampled
+    std::unique_ptr<Loaders> loaders_;    // null without extra load
 
     uint32_t stretches_ = 0;
     uint32_t stretch_ = 0;        // of the current segment
