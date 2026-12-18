@@ -49,10 +49,6 @@ inline __attribute__((always_inline)) volatile tt_l1_ptr Staging<RECORD_BYTES>* 
 
 #if defined(KERNEL_BUILD)
 
-// The firmware stores the count when a replay arrives, and later pushes store the same value again.
-#undef FLIGHT_TRIAL
-#define FLIGHT_TRIAL(count) (flight_recorder::staging()->progress.replay % (count))
-
 #if FLIGHT_RECORDER >= 3
 
 struct Span {
