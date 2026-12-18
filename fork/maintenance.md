@@ -89,6 +89,7 @@ Search the checked-out channel for a key to locate the patch.
 | wait for each ttsim core's profiler flush | `TT-SIM-PROFILER-SYNC` | `tt_metal/impl/profiler/tt_metal_profiler.cpp` |
 | place ttsim device zones on host time in Tracy | `TT-SIM-PROFILER-SYNC` | `tt_metal/impl/profiler/`, `llrt/llrt.cpp`, `impl/program/slow_dispatch.cpp`, `impl/host_api/tt_metal.cpp` |
 | place hardware device zones per chip and per read | `remote_clock_offset` | `tt_metal/impl/profiler/` |
+| on `stable` only: record every op, step, host event and chip clock into files of bounded size | `FLIGHT_RECORDER` | `tt_metal/impl/flight_recorder/`, `hw/inc/internal/profiler/flight_recorder.hpp`, `hw/inc/hostdev/flight_recorder.h`, `ttnn/core/flight_recorder.cpp`, with hooks in `brisc.cc`, `kernel_profiler.hpp`, `jit_build/build.cpp`, `distributed/`, `impl/allocator/`, `profiler_initializer.cpp` and `ttnn/api/ttnn/device_operation.hpp` |
 | discard device markers without reading them | `DiscardMeshDeviceProfilerResults` | `tt_metal/impl/profiler/`, `ttnn/cpp/ttnn-nanobind/device.cpp`, `ttnn/ttnn/` |
 | ship tt_transformers' `models/` for vLLM on ttsim | `model_params` | `setup.py`, `models/ttt_compat/tt/model_config.py` |
 | bundle the SFPI compiler and licenses | `BUNDLE_SFPI` | `setup.py`, `tt_metal/sfpi-licenses/` |
@@ -122,6 +123,46 @@ AICLK can drop under load. A single fit at mesh open can drift by hundreds of mi
 Tracy interpolates between anchors and uses the opening slope outside them. A midpoint can be off by half the logged read latency, about 4 µs over PCIe and up to a few hundred µs over Ethernet. Interpolation cannot recover rate changes between anchors.
 
 Sampling launches no kernel and writes no profiler buffer. Mid-run reads and discards reject active Metal trace capture. The final read at mesh close still works. Accumulate mode skips the opening sync and keeps the previous placement.
+
+### Flight recorder
+
+The flight recorder replaces zone markers when you want to watch a whole workload instead of a few steps. Set `TT_METAL_FLIGHT_RECORDER` to an existing directory. Each process then writes a folder `<pid>/` there:
+
+| File | Content |
+| --- | --- |
+| `<stream>.<number>` | Rows of one kind, such as op records, trace replays or host events. The header of each file names its columns as a numpy dtype. |
+| `definitions.jsonl` | Names of ops, traces and events, and the settings of each opened chip. |
+
+A stream is a series of files that only grow. A reader may copy rows at any time, also after the process crashed, and deletes the files it has finished. Without a reader, the process deletes its oldest files to stay inside the buffer size. `stream.hpp` and `hostdev/flight_recorder.h` define the rows.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `TT_METAL_FLIGHT_RECORDER_LEVEL` | 1 | 1 records op times, engine counters and NoC words. 2 also times every blocking wait in data movement kernels. 3 also keeps the marks that kernels set. |
+| `TT_METAL_FLIGHT_RECORDER_MBPS` | 4 | Bytes per second that the host may read from each chip, in MB. |
+| `TT_METAL_FLIGHT_RECORDER_READ` | auto | Which share of the time slots the host reads: `auto` follows the rate, `all`, `none`, or `1/N` with a power of two. |
+| `TT_METAL_FLIGHT_RECORDER_SLOW` | off | Also reads each trace replay that took this many times as long as the latest others of its trace, such as 1.25. |
+| `TT_METAL_FLIGHT_RECORDER_HALVING_MB` | 0 | Halve that rate each time this many MB have been read, so a long run fits on a disk. 0 keeps the rate. |
+| `TT_METAL_FLIGHT_RECORDER_BUFFER_MB` | 64 | Most bytes that the files of a process hold. |
+
+Every core writes one record per op into a ring in DRAM, and a mark per trace replay into L1. BRISC firmware does this after it has reported that the core is done, so a record delays only the next launch on that core. The device never waits for the host. The host reads the marks of every replay, so every step has a time. It reads the records of random slots of 50 ms, and both chips use the same slots. Slots are chosen before anyone knows what runs in them, so averages over them are fair. Slow replays are read in addition and marked as such.
+
+A record starts when the dispatcher lets the op run. A core loads its next op while the one before still runs on other cores, so the launch message arrives too early to time anything.
+
+At level 3 a kernel on any RISC can set ten values per core and op, numbered 0 to 9. Below level 3 both macros compile to nothing.
+
+```cpp
+{
+    FLIGHT_SPAN(0);  // adds the time until the end of this block
+    cb_wait_front(CB_WEIGHTS, 1);
+}
+FLIGHT_POINT(1);  // keeps the time since the op began, the last one if it runs again
+```
+
+[tt-warm](https://github.com/Stanley5249/tt-warm) collects these files and answers questions about them.
+
+Decoding Gemma 4 from a trace on an N300, level 1 made a step 0.14% longer, level 2 0.78% and level 3 0.96%. Level 2 and 3 make kernels larger. Binaries that no longer fit in the kernel config ring in L1 are sent again before each launch, which can cost more than the waits being measured. The `trace.launch` events show the bytes sent again for each op.
+
+The recorder uses the L1 and DRAM buffers of the marker profiler, so one process can run only one of them. It covers Tensix worker cores and leaves out Ethernet and dispatch cores.
 
 ## Syncing with upstream
 
