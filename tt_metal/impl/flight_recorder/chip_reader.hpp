@@ -69,7 +69,6 @@ private:
     void read_segment(uint64_t limit, uint64_t now_cycles);
     // Reads the records [begin, end) of a core, without those that started before the cycle `since`.
     void read_records(const Core& core, uint64_t begin, uint64_t end, uint64_t since, ReadRow& read);
-    void read_condition();  // clock, power and temperature
     void copy_from_dram(void* target, uint32_t bytes, uint32_t bank, uint64_t address);
     void update_level(uint64_t elapsed_ns);
     // Bytes per ns that record copies get through the link to this chip.

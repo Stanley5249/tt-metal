@@ -10,7 +10,7 @@
 // batches while the core waits for work. DRAM writes are posted, and the next kernel starts only after they have left
 // the core. Level 1 adds one store to the BRISC kernel, because a core loads its next op before the dispatcher lets it
 // run, and only the kernel sees that moment. At level 2 the data movement kernels also time themselves and their
-// blocking waits. Level 3 adds the marks that kernel authors place.
+// blocking waits, and the marks that kernel authors place are built in.
 //
 // Included at the end of kernel_profiler.hpp, where it replaces the no-op hooks.
 
@@ -49,7 +49,7 @@ inline __attribute__((always_inline)) volatile tt_l1_ptr Staging<RECORD_BYTES>* 
 
 #if defined(KERNEL_BUILD)
 
-#if FLIGHT_RECORDER >= 3
+#if FLIGHT_RECORDER >= 2
 
 struct Span {
     volatile tt_l1_ptr uint32_t& sum;
@@ -257,7 +257,7 @@ __attribute__((noinline)) void init() {
     for (uint32_t i = 0; i < sizeof(Staging<RECORD_BYTES>::records) / sizeof(uint32_t); i++) {
         records[i] = 0;
     }
-#if FLIGHT_RECORDER >= 3
+#if FLIGHT_RECORDER >= 2
     for (uint32_t i = 0; i < MARKS; i++) {
         staging()->marks[i] = 0;
     }
@@ -364,8 +364,6 @@ __attribute__((noinline)) void compose() {
     word(((brisc_end - brisc_start) >> shift | (brisc_buffer >> shift) << 16) & has_brisc);
     word((brisc_semaphore >> shift & has_brisc) | ((ncrisc_end - ncrisc_start) >> shift << 16 & has_ncrisc));
     word((ncrisc_buffer >> shift | (ncrisc_semaphore >> shift) << 16) & has_ncrisc);
-#endif
-#if FLIGHT_RECORDER >= 3
     for (uint32_t i = 0; i < MARKS; i += 2) {
         volatile tt_l1_ptr uint32_t* marks = &staging()->marks[i];
         word(marks[0] >> shift | (marks[1] >> shift) << 16);

@@ -32,8 +32,8 @@ struct TraceNode;
 
 namespace flight_recorder {
 
-// 0: off, 1: op times and engine counters, 2: also what the data movement kernels waited for, 3: also the marks that
-// kernels set.
+// 0: off, 1: op times and engine counters, 2: also what the data movement kernels waited for, and the
+// marks that kernels set.
 inline uint32_t level() {
     static const uint32_t value = [] {
         const char* directory = std::getenv("TT_METAL_FLIGHT_RECORDER");
@@ -41,7 +41,7 @@ inline uint32_t level() {
         if (directory == nullptr || *directory == '\0') {
             return 0u;
         }
-        return level != nullptr && (*level == '2' || *level == '3') ? static_cast<uint32_t>(*level - '0') : 1u;
+        return level != nullptr && std::string_view(level) == "2" ? 2u : 1u;
     }();
     return value;
 }

@@ -50,7 +50,7 @@ constexpr uint32_t MARKS = 10;
 struct OpWaits {
     uint16_t brisc[3];  // how long the kernel ran, waited for a circular buffer, and waited for a semaphore
     uint16_t ncrisc[3];
-    uint16_t marks[MARKS];  // level 3: what FLIGHT_SPAN and FLIGHT_POINT of any kernel on the core measured
+    uint16_t marks[MARKS];  // what FLIGHT_SPAN and FLIGHT_POINT of any kernel on the core measured
 };
 static_assert(sizeof(OpWaits) == sizeof(OpRecord));
 

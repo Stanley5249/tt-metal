@@ -106,7 +106,7 @@ struct ReadRow {
         "begin:8 end:8 stretch:4 records:4 records_lost:4 opening:4 chip:4 reserved:4";
 };
 
-// What one chip and its reader did so far, and the chip's condition.
+// What one chip and its reader did so far.
 struct TelemetryRow {
     uint64_t time_ns;
     uint64_t composed;      // records the cores wrote
@@ -115,17 +115,11 @@ struct TelemetryRow {
     uint64_t invalid;       // failed the sequence or check test
     uint64_t read_ns;       // host time spent in device reads
     uint64_t busy_cycles;   // core time spent recording, summed over cores
-    uint32_t aiclk_mhz;     // the rest is the latest report of the chip's firmware, or 0
-    uint32_t power_w;
-    uint32_t current_a;
-    uint32_t core_mv;
-    uint32_t asic_mc;    // temperature in thousandths of a degree
-    uint32_t throttler;  // Wormhole's THROTTLER word
     uint32_t opening;
     uint32_t chip;
     static constexpr std::string_view COLUMNS =
-        "time_ns:8 composed:8 read:8 overwritten:8 invalid:8 read_ns:8 busy_cycles:8 aiclk_mhz:4 power_w:4 "
-        "current_a:4 core_mv:4 asic_mc:4 throttler:4 opening:4 chip:4";
+        "time_ns:8 composed:8 read:8 overwritten:8 invalid:8 read_ns:8 busy_cycles:8 opening:4 "
+        "chip:4";
 };
 
 class StreamWriter {

@@ -22,8 +22,6 @@
 #include "impl/context/metal_env_impl.hpp"
 #include "llrt/hal.hpp"
 #include "llrt/tt_cluster.hpp"
-#include <tt-umd/firmware/firmware_info_provider.hpp>
-#include <tt-umd/types/wormhole_telemetry.hpp>
 
 namespace tt::tt_metal::flight_recorder {
 
@@ -83,7 +81,7 @@ ChipReader::ChipReader(Recorder& recorder, MetalEnvImpl& env, Device& device, ui
     cluster_(env.get_cluster()),
     chip_(device.id()),
     opening_(opening),
-    record_bytes_(sizeof(OpRecord) * std::min(level(), 2u)) {
+    record_bytes_(sizeof(OpRecord) * level()) {
     const auto& hal = env.get_hal();
     control_address_ = hal.get_dev_addr(HalProgrammableCoreType::TENSIX, HalL1MemAddrType::PROFILER);
     telemetry_.opening = opening_;
@@ -202,7 +200,6 @@ void ChipReader::run() {
                 core.next = core.pushed;
             }
         }
-        read_condition();
         telemetry_.time_ns = now;
         recorder_.telemetry.append(telemetry_);
         for (StreamWriter* stream : recorder_.streams) {
@@ -350,23 +347,6 @@ void ChipReader::copy_from_dram(void* target, uint32_t bytes, uint32_t bank, uin
     copied_bytes_ += bytes;
     copy_ns_ += elapsed;
     telemetry_.read_ns += elapsed;
-}
-
-void ChipReader::read_condition() {
-    auto* device = cluster_.get_driver()->get_chip(chip_)->get_tt_device();
-    auto* firmware = device != nullptr ? device->get_firmware_info_provider() : nullptr;
-    if (firmware == nullptr) {
-        return;
-    }
-    telemetry_.aiclk_mhz = firmware->get_aiclk().value_or(0);
-    telemetry_.power_w = firmware->get_tdp().value_or(0);
-    telemetry_.current_a = firmware->get_tdc().value_or(0);
-    telemetry_.core_mv = firmware->get_vcore().value_or(0);
-    telemetry_.asic_mc = static_cast<uint32_t>(firmware->get_asic_temperature().value_or(0) * 1000);
-    if (cluster_.arch() == tt::ARCH::WORMHOLE_B0) {
-        telemetry_.throttler =
-            device->get_firmware_telemetry_reader()->read_entry(tt::umd::wormhole::LegacyTelemetryTag::THROTTLER);
-    }
 }
 
 void ChipReader::read_segment(uint64_t limit, uint64_t now_cycles) {
