@@ -84,7 +84,6 @@ private:
     void update_level(uint64_t elapsed_ns);
     // Bytes per ns that record copies get through the link to this chip.
     double link_rate() const;
-    void report_stall();
 
     Recorder& recorder_;
     const Cluster& cluster_;
@@ -92,7 +91,6 @@ private:
     const uint8_t opening_;
     const size_t record_bytes_;
     uint64_t control_address_ = 0;
-    uint64_t subordinates_address_ = 0;
     uint64_t table_address_ = 0;
     uint32_t ring_records_ = 0;
     std::vector<Core> cores_;

@@ -252,7 +252,6 @@ __attribute__((noinline)) void push(uint32_t row) {
 
 __attribute__((noinline)) void init() {
     control()->enabled = 0;
-    control()->running = 0;
     // compose() skips the words of a record that are always zero.
     volatile tt_l1_ptr uint32_t* records = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(staging()->records);
     for (uint32_t i = 0; i < sizeof(Staging<RECORD_BYTES>::records) / sizeof(uint32_t); i++) {
@@ -288,7 +287,6 @@ inline __attribute__((always_inline)) void begin(volatile tt_l1_ptr launch_msg_t
     launch_program = launch->kernel_config.host_assigned_id;
     launch_enables = launch->kernel_config.enables & 0x1F;
     control()->go = 0;
-    control()->running = launch_program;
 }
 
 // The instruction cache is cold here, so this favors little code over few instructions. Register and L1 reads are slow
@@ -298,7 +296,6 @@ __attribute__((noinline)) void compose() {
     const uint32_t now_hi = clock_high();
     const uint32_t is_enabled = control()->enabled;
     const uint32_t enables = launch_enables;
-    control()->running = 0;
     if (enables == 0 || is_enabled != ENABLED) {
         return;
     }

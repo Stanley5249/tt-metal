@@ -86,8 +86,7 @@ struct Control {
     uint32_t table_address;  // this core's entry in the first row of the progress table, in bank 0
     uint32_t table_stride;   // bytes of a row
     // Written by the device.
-    uint32_t running;  // program of the op that the core loads or runs, or 0
-    uint32_t go;       // when the dispatcher let it run, and 0 before
+    uint32_t go;  // when the dispatcher let it run, and 0 before
 };
 
 // Follows Control, at profiler_msg_t::buffer.
