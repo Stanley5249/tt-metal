@@ -5,6 +5,7 @@
 #pragma once
 
 #include <condition_variable>
+#include <deque>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -28,6 +29,22 @@ namespace tt::tt_metal::flight_recorder {
 // Whether a chip that reads one time slot in 2^level reads this one. Each choice is random, and a slot chosen at one
 // level is also chosen at every lower one, so chips that read at different rates still share slots.
 bool is_chosen(uint64_t slot, uint32_t level);
+
+// Which numbers of a ring the host has read: those of the current segment [begin, end), and the latest earlier ones.
+struct Cursor {
+    using Range = std::pair<uint64_t, uint64_t>;
+    static constexpr size_t MOST = 256;  // many more than a ring holds
+    uint64_t begin = 0;
+    uint64_t end = 0;
+    std::deque<Range> earlier;
+
+    void open(uint64_t at);
+    // Marks [from, to) as read and returns its parts that were not, in order.
+    std::vector<Range> claim(uint64_t from, uint64_t to);
+
+private:
+    void keep(Range range);
+};
 
 // Copies one chip's op records to the host while the workload runs.
 //

@@ -82,6 +82,47 @@ bool is_chosen(uint64_t slot, uint32_t level) {
     return true;
 }
 
+void Cursor::keep(Range range) {
+    if (range.first == range.second) {
+        return;
+    }
+    if (earlier.size() == MOST) {
+        earlier.pop_front();
+    }
+    earlier.push_back(range);
+}
+
+void Cursor::open(uint64_t at) {
+    keep({begin, end});
+    begin = end = at;
+}
+
+std::vector<Cursor::Range> Cursor::claim(uint64_t from, uint64_t to) {
+    std::vector<Range> parts;
+    if (from < to) {
+        parts.emplace_back(from, to);
+    }
+    const auto take_out = [&](const Range& read) {
+        std::vector<Range> rest;
+        for (const auto& [low, high] : parts) {
+            if (const uint64_t left = std::min(high, read.first); low < left) {
+                rest.emplace_back(low, left);
+            }
+            if (const uint64_t right = std::max(low, read.second); right < high) {
+                rest.emplace_back(right, high);
+            }
+        }
+        parts = std::move(rest);
+    };
+    take_out({begin, end});
+    std::ranges::for_each(earlier, take_out);
+    std::ranges::for_each(parts, [&](const Range& part) { keep(part); });
+    if (to > end) {
+        open(to);
+    }
+    return parts;
+}
+
 ChipReader::ChipReader(Recorder& recorder, MetalEnvImpl& env, Device& device, uint8_t opening) :
     recorder_(recorder),
     cluster_(env.get_cluster()),
