@@ -212,7 +212,10 @@ void ChipReader::run() {
     pthread_setname_np(pthread_self(), fmt::format("tt-flight-{}", chip_).c_str());
     uint64_t slot = 0;
     uint64_t polled_ns = now_ns();
-    bool reading = false;
+    // Nothing was skipped yet, so a chip that may be read is read from its first record.
+    bool reading = recorder_.policy.automatic || recorder_.policy.level == 0;
+    stretch_ = ++stretches_;
+    segment_begin_ = sample_clock();
     for (bool closing = false; !closing;) {
         {
             std::unique_lock lock(mutex_);
@@ -240,7 +243,8 @@ void ChipReader::run() {
         }
         const bool was_reading = reading;
         reading = level_ != ReadPolicy::NEVER && is_chosen(now_ns() / SLOT_NS, level_);
-        if (reading && !(was_reading && now_ns() / SLOT_NS == slot)) {
+        // Level 0 reads every slot, so a pass that ran into the next one must not leave a gap.
+        if (reading && !(was_reading && (level_ == 0 || now_ns() / SLOT_NS == slot))) {
             poll();
             stretch_ = ++stretches_;
             segment_begin_ = stretch_begin_ = sample_clock();
@@ -484,11 +488,12 @@ void ChipReader::read_segment(ReadReason reason, uint64_t limit, uint64_t now_cy
     read.begin = segment_begin_;
     for (Core& core : cores_) {
         const uint64_t from = core.cursor.end;
-        const uint64_t first = read_records(core, from, core.pushed, stretch_begin_, read);
+        const uint64_t to = core.pushed;  // a retry polls, and what it finds belongs to the next read
+        const uint64_t first = read_records(core, from, to, stretch_begin_, read);
         if (from == core.cursor.begin) {
             core.cursor.begin = first;  // a slow replay may still need what began before this stretch
         }
-        core.cursor.end = core.pushed;
+        core.cursor.end = to;
         if (now_ns() - clock_read_ns_ > CLOCK_NS) {
             sample_clock();
         }

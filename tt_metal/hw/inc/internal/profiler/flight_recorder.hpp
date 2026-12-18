@@ -274,6 +274,9 @@ __attribute__((noinline)) void init() {
         reg_write(bank + 8, 0);
         reg_write(bank + 8, COUNTERS_START);
     }
+    // The NoC counters keep counting between processes, so the first op would own all earlier traffic.
+    words_seen[0] = words_received();
+    words_seen[1] = words_sent();
 }
 
 __attribute__((noinline)) void trace_replayed() {
