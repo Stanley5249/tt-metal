@@ -1975,7 +1975,7 @@ void FDMeshCommandQueue::record_end() {
         }
         SimpleTraceAllocator allocator{ringbuffer_configs};
         allocator.allocate_trace_programs(hal, trace_nodes);
-        flight_recorder::trace_recorded(*mesh_device_, trace_nodes);
+        flight_recorder::trace_recorded(trace_nodes);
 
         // Each device range produces an independent trace byte stream, so reset the prefetcher
         // cache manager to give each range a clean slate.

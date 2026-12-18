@@ -407,7 +407,6 @@ class CMakeBuild(build_ext):
             "impl/buffers/tensor_prefetcher_fifo.hpp",
             "impl/buffers/tensor_prefetcher_request.hpp",
             "impl/dispatch/kernels/**/*",
-            "impl/flight_recorder/kernels/**/*",
             "impl/streaming_profiler/kernels/**/*",
             "include/**/*",
             "kernels/**/*",

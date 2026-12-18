@@ -53,9 +53,8 @@ void stop_devices();
 void buffer_event(
     std::string_view event, BufferType type, uint64_t address, uint64_t size, const AllocatorImpl* allocator);
 
-// Writes the kernel bytes that the dispatcher sends before each launch of a trace, and where it puts each kernel's code
-// when program counters are sampled.
-void trace_recorded(IDevice& device, const std::vector<TraceNode*>& nodes);
+// Writes the kernel bytes that the dispatcher sends before each launch of a trace.
+void trace_recorded(const std::vector<TraceNode*>& nodes);
 
 // Which parts of the run the host reads.
 //
@@ -122,10 +121,8 @@ public:
     Stream<EventRow> events;
     Stream<EventRow> captures;  // the events around the capture of a trace
     Stream<TelemetryRow> telemetry;
-    Stream<SampledRow> samples;
     Stream<ReadRow> reads;
-    const std::array<StreamWriter*, 8> streams{
-        &records, &replays, &clocks, &events, &captures, &telemetry, &samples, &reads};
+    const std::array<StreamWriter*, 7> streams{&records, &replays, &clocks, &events, &captures, &telemetry, &reads};
 };
 
 }  // namespace flight_recorder

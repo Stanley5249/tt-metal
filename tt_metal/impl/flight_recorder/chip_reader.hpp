@@ -18,7 +18,6 @@
 
 #include "hostdev/flight_recorder.h"
 #include "impl/flight_recorder/recorder.hpp"
-#include "impl/flight_recorder/sampler.hpp"
 
 namespace tt {
 class Cluster;
@@ -76,19 +75,15 @@ private:
     // Whether the replay took much longer than the latest ones with as many records.
     bool is_slow(const ReplayRow& replay);
     // Reads what was recorded since the last call, or in the slow replays. Both write a ReadRow.
-    void read_segment(ReadReason reason, uint64_t limit, double part, uint64_t now_cycles);
+    void read_segment(ReadReason reason, uint64_t limit, uint64_t now_cycles);
     void read_slow_replays(bool closing);
-    void finish_read(const ReadRow& read);
     // Reads the records [begin, end) of a core, without those that started before the cycle `since`.
     uint64_t read_records(const Core& core, uint64_t begin, uint64_t end, uint64_t since, ReadRow& read);
-    void read_samples(const std::vector<Samplers::Range>& ranges, ReadRow& read);
     void read_condition();  // clock, power and temperature
     void copy_from_dram(void* target, uint32_t bytes, uint32_t bank, uint64_t address);
-    uint64_t recorded_bytes() const;
     void update_level(uint64_t elapsed_ns);
     // Bytes per ns that record copies get through the link to this chip.
     double link_rate() const;
-    double growth() const;  // bytes that the host hands on for each byte that it copies
     void report_stall();
 
     Recorder& recorder_;
@@ -101,7 +96,6 @@ private:
     uint64_t table_address_ = 0;
     uint32_t ring_records_ = 0;
     std::vector<Core> cores_;
-    std::unique_ptr<Samplers> samplers_;  // null when nothing is sampled
 
     uint32_t stretches_ = 0;
     uint32_t stretch_ = 0;        // of the current segment
@@ -111,7 +105,7 @@ private:
     uint64_t stretch_begin_ = 0;
     uint32_t level_ = 0;                                         // one slot in 2^level_ is read
     uint32_t next_replay_ = 1;                                   // replays before this one are finished
-    uint64_t seen_bytes_ = 0;                                    // recorded_bytes() at the last poll
+    uint64_t seen_bytes_ = 0;                                    // record bytes at the last poll
     double demand_ = 0;                                          // bytes that the cores record per ns
     std::unordered_map<uint64_t, std::vector<uint64_t>> usual_;  // by trace, the lengths of the latest replays
     std::deque<SlowReplay> slow_;                                // not read yet
