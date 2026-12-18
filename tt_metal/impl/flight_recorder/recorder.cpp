@@ -9,7 +9,6 @@
 #include <unistd.h>
 
 #include <algorithm>
-#include <bit>
 #include <ctime>
 #include <limits>
 #include <memory>
@@ -47,22 +46,14 @@ uint64_t env_number(const char* name, uint64_t fallback) {
     return value != nullptr && *value != '\0' ? std::strtoull(value, nullptr, 10) : fallback;
 }
 
-ReadPolicy parse_policy(std::string_view share, double slow) {
-    ReadPolicy policy{.automatic = share.empty() || share == "auto", .slow = slow};
-    if (policy.automatic || share == "all") {
-        return policy;
-    }
-    policy.level = ReadPolicy::NEVER;
-    if (share != "none") {
-        const uint64_t parts =
-            share.starts_with("1/") ? std::strtoull(std::string(share.substr(2)).c_str(), nullptr, 10) : 0;
-        TT_FATAL(
-            std::has_single_bit(parts),
-            "TT_METAL_FLIGHT_RECORDER_READ must be auto, all, none or 1/N with a power of two, not {}",
-            share);
-        policy.level = std::countr_zero(parts);
-    }
-    return policy;
+bool env_read_all() {
+    const char* value = std::getenv("TT_METAL_FLIGHT_RECORDER_READ");
+    const std::string_view share = value != nullptr ? value : "";
+    TT_FATAL(
+        share.empty() || share == "auto" || share == "all",
+        "TT_METAL_FLIGHT_RECORDER_READ must be auto or all, not {}",
+        share);
+    return share == "all";
 }
 
 std::vector<std::unique_ptr<ChipReader>>& readers() {
@@ -71,12 +62,6 @@ std::vector<std::unique_ptr<ChipReader>>& readers() {
 }
 
 }  // namespace
-
-ReadPolicy ReadPolicy::from_environment() {
-    const char* share = std::getenv("TT_METAL_FLIGHT_RECORDER_READ");
-    const char* slow = std::getenv("TT_METAL_FLIGHT_RECORDER_SLOW");
-    return parse_policy(share != nullptr ? share : "", slow != nullptr ? std::strtod(slow, nullptr) : 0);
-}
 
 Recorder* Recorder::get() {
     static Recorder* const recorder = []() -> Recorder* {
@@ -96,7 +81,7 @@ Recorder* Recorder::get() {
 Recorder::Recorder(const std::filesystem::path& directory, size_t buffer_bytes) :
     bytes_per_second(env_number("TT_METAL_FLIGHT_RECORDER_MBPS", 4) * 1'000'000),
     halving_bytes(env_number("TT_METAL_FLIGHT_RECORDER_HALVING_MB", 0) * 1'000'000),
-    policy(ReadPolicy::from_environment()),
+    read_all(env_read_all()),
     definitions_(open((directory / "definitions.jsonl").c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600)),
     records(
         directory / "records",
@@ -239,9 +224,7 @@ void define(std::string_view json_line) {
 
 void replay_submitted(uint64_t buffer) {
     if (impl::Recorder* recorder = impl::Recorder::get()) {
-        const uint64_t replay = ++recorder->replays_submitted;
-        recorder->replay_buffers[replay % recorder->replay_buffers.size()] = buffer;
-        instant("trace.submit", {replay, buffer});
+        instant("trace.submit", {++recorder->replays_submitted, buffer});
     }
 }
 

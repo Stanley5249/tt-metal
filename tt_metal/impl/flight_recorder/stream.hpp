@@ -91,30 +91,19 @@ struct EventRow {
     static constexpr std::string_view COLUMNS = "start_ns:8 end_ns:8 args:4*8 thread:4 name:4 text:4 reserved:4";
 };
 
-// Why the host read a part of a chip's records.
-enum class ReadReason : uint32_t {
-    SHARE = 1,  // its time slot was chosen at random
-    SLOW = 2,   // a replay took longer than others of its kind
-    TAIL = 3,   // the newest records of a chip that stopped
-};
-
 // One part of a chip's time that the host chose to read, and what it got. Time that no row covers was left out on
 // purpose. Loss has counts of its own.
 struct ReadRow {
     uint64_t begin;  // in the workers' cycles
     uint64_t end;
     uint32_t stretch;
-    uint32_t reason;
-    uint32_t replay;        // the slow one, or 0
     uint32_t records;       // op records that arrived
     uint32_t records_lost;  // chosen, but overwritten first or damaged
-    uint32_t records_left;  // of a slow replay, but more than the byte budget allowed
     uint32_t opening;
     uint32_t chip;
-    uint32_t reserved[2];  // keeps the row a multiple of 8 bytes
+    uint32_t reserved;  // keeps the row a multiple of 8 bytes
     static constexpr std::string_view COLUMNS =
-        "begin:8 end:8 stretch:4 reason:4 replay:4 records:4 records_lost:4 records_left:4 opening:4 chip:4 "
-        "reserved:4*2";
+        "begin:8 end:8 stretch:4 records:4 records_lost:4 opening:4 chip:4 reserved:4";
 };
 
 // What one chip and its reader did so far, and the chip's condition.
