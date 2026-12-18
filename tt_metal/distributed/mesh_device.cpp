@@ -52,6 +52,7 @@
 #include <experimental/fabric/fabric_types.hpp>
 #include "distributed/fd_mesh_command_queue.hpp"
 #include "distributed/realtime_profiler_manager.hpp"
+#include <tt-metalium/experimental/flight_recorder.hpp>
 #include <tt-metalium/experimental/trace_allocation_tracker.hpp>
 #include "impl/streaming_profiler/receiver.hpp"
 #include "impl/buffers/tensor_prefetcher_manager.hpp"
@@ -1697,6 +1698,7 @@ SystemMemoryManager& MeshDeviceImpl::sysmem_manager() {
 
 void MeshDeviceImpl::release_mesh_trace(const MeshTraceId& trace_id) {
     TracyTTMetalReleaseMeshTrace(*this, this->get_device_ids(), *trace_id);
+    experimental::flight_recorder::instant("trace.release", {*trace_id});
 
     validate_sub_device_manager_tracker();
     {
@@ -1728,6 +1730,7 @@ MeshTraceId MeshDeviceImpl::begin_mesh_trace(uint8_t cq_id) {
 
 void MeshDeviceImpl::begin_mesh_trace(uint8_t cq_id, const MeshTraceId& trace_id) {
     TracyTTMetalBeginMeshTrace(*this, this->get_device_ids(), *trace_id);
+    experimental::flight_recorder::instant("trace.begin", {*trace_id});
     TT_FATAL(
         !this->mesh_command_queues_[cq_id]->trace_id().has_value(),
         "CQ {} is already being used for tracing tid {}",
@@ -1763,6 +1766,7 @@ void MeshDeviceImpl::begin_mesh_trace(uint8_t cq_id, const MeshTraceId& trace_id
 
 void MeshDeviceImpl::end_mesh_trace(uint8_t cq_id, const MeshTraceId& trace_id) {
     TracyTTMetalEndMeshTrace(*this, this->get_device_ids(), *trace_id);
+    const experimental::flight_recorder::Scope recorder_scope("trace.end", {*trace_id});
 
     // Register the trace on any exit, including thrown exceptions, so subsequent allocations are treated
     // conservatively until the trace is released.
@@ -1805,6 +1809,7 @@ void MeshDeviceImpl::end_mesh_trace(uint8_t cq_id, const MeshTraceId& trace_id) 
 void MeshDeviceImpl::replay_mesh_trace(uint8_t cq_id, const MeshTraceId& trace_id, bool blocking) {
     TTZoneScopedD(DISPATCH);
     TracyTTMetalReplayMeshTrace(*this, this->get_device_ids(), *trace_id);
+    const experimental::flight_recorder::Scope recorder_scope("trace.replay", {*trace_id, blocking});
     auto* active_sub_device_manager = sub_device_manager_tracker_->get_active_sub_device_manager();
     const auto& trace_buffer = active_sub_device_manager->get_trace(trace_id);
     TT_FATAL(

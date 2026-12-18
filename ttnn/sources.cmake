@@ -15,6 +15,7 @@ set(TTNN_CORE_SRCS
     core/device.cpp
     core/device_operation_detail.cpp
     cpp/tools/profiler/op_profiler_json.cpp
+    core/flight_recorder.cpp
     core/distributed/api.cpp
     core/distributed/distributed_tensor.cpp
     core/distributed/distribution_mode.cpp
@@ -136,6 +137,7 @@ set(TTNN_SRC_PYBIND
     cpp/ttnn-nanobind/layer_ack_service.cpp
     cpp/ttnn-nanobind/layer_completion.cpp
     cpp/ttnn-nanobind/mesh_socket.cpp
+    cpp/ttnn-nanobind/flight_recorder.cpp
     cpp/ttnn-nanobind/profiler.cpp
     cpp/ttnn-nanobind/program_descriptors.cpp
     cpp/ttnn-nanobind/program_spec.cpp
@@ -192,6 +194,7 @@ set(TTNN_CORE_JIT_API_HEADERS
 
 set(TTNNCPP_API_HEADERS
     api/tools/profiler/op_profiler.hpp
+    api/ttnn/flight_recorder.hpp
     api/tools/profiler/op_profiler_serialize.hpp
     api/ttnn/async_runtime.hpp
     api/ttnn/cluster.hpp

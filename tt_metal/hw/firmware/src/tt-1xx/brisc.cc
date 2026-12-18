@@ -543,6 +543,7 @@ int main() {
             !(mailboxes->launch[mailboxes->launch_msg_rd_ptr].kernel_config.preload & DISPATCH_ENABLE_FLAG_PRELOAD)) {
             invalidate_l1_cache();
             __builtin_riscv_pause();  // waiting; see trisc.cc
+            FLIGHT_RECORDER_IDLE();
             // While the go signal for kernel execution is not sent, check if the worker was signalled
             // to reset its launch message read pointer.
             if (go_message_signal == RUN_MSG_RESET_READ_PTR_FROM_HOST) {
@@ -684,6 +685,7 @@ int main() {
                     }
                     start_ncrisc_kernel_run(enables);
                     wait_for_go_message();
+                    FLIGHT_RECORDER_GO();
                 }
                 WAYPOINT("D");
 

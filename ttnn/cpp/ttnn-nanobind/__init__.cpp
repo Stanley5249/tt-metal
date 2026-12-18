@@ -30,6 +30,7 @@
 #include "ttnn-nanobind/operations/core.hpp"
 #include "ttnn-nanobind/operations/trace.hpp"
 #include "ttnn-nanobind/operations/command_list.hpp"
+#include "ttnn-nanobind/flight_recorder.hpp"
 #include "ttnn-nanobind/profiler.hpp"
 #include "ttnn-nanobind/program_descriptors.hpp"
 #include "ttnn-nanobind/program_spec.hpp"
@@ -269,6 +270,7 @@ NB_MODULE(_ttnn, mod) {
     auto m_layer_ack_service = mod.def_submodule("layer_ack_service", "ttnn per-layer completion ack service");
     auto m_layer_completion = mod.def_submodule("layer_completion", "Pipelined-prefill layer-completion ring/router");
     auto m_mesh_socket = mod.def_submodule("mesh_socket", "ttnn mesh socket");
+    auto m_flight_recorder = mod.def_submodule("flight_recorder", "Host events of the flight recorder");
     auto m_profiler = mod.def_submodule("profiler", "Submodule defining the profiler");
     auto m_reports = mod.def_submodule("reports", "ttnn reports");
     auto m_operations = mod.def_submodule("operations", "ttnn Operations");
@@ -345,6 +347,7 @@ NB_MODULE(_ttnn, mod) {
     ttnn::d2h_stream_service::py_module(m_d2h_stream_service);
     ttnn::d2d_stream_service::py_module(m_d2d_stream_service);
     ttnn::mesh_socket::py_module(m_mesh_socket);
+    ttnn::flight_recorder::py_module(m_flight_recorder);
     ttnn::profiler::py_module(m_profiler);
     ttnn::reports::py_module(m_reports);
     ttnn::tensor_accessor_args::py_module(m_tensor_accessor_args);

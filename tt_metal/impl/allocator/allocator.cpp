@@ -8,6 +8,7 @@
 #include <tt-metalium/experimental/range_lockstep_allocation/buffer.hpp>
 #include "allocator_state.hpp"
 #include <tt-metalium/experimental/allocation_context.hpp>
+#include "flight_recorder/recorder.hpp"
 #include "allocator_types.hpp"
 #include <tt-metalium/buffer.hpp>
 #include "impl/buffers/buffer_impl.hpp"
@@ -290,6 +291,7 @@ DeviceAddr AllocatorImpl::allocate_buffer(Buffer* buffer) {
         }
     }
     allocated_buffers_.insert(buffer);
+    flight_recorder::buffer_event("buffer.allocate", buffer_type, address, size, this);
     if (tracking_enabled_ && !unsafe_tracked_ids_by_manager_and_trace_.empty()) [[unlikely]] {
         this->record_allocation_if_unsafe(buffer);
     }
@@ -326,6 +328,7 @@ void AllocatorImpl::deallocate_buffer(Buffer* buffer) {
         }
     }
     allocated_buffers_.erase(buffer);
+    flight_recorder::buffer_event("buffer.free", buffer_type, address, buffer->aligned_size(), this);
     if (tracking_enabled_ && !unsafe_allocation_contexts_.empty()) [[unlikely]] {
         this->record_deallocation(buffer->unique_id());
     }

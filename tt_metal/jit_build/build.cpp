@@ -32,6 +32,7 @@
 #include <vector>
 
 #include "hostdev/observability_event_descriptor.h"
+#include "impl/flight_recorder/recorder.hpp"
 
 #include <enchantum/enchantum.hpp>
 #include <fmt/base.h>
@@ -389,6 +390,9 @@ void JitBuildEnv::init(
         if (rtoptions.get_streaming_profiler_inline_enabled()) {
             this->defines_ += "-DPROFILE_INLINE_ENABLED=1 ";
         }
+    }
+    if (const uint32_t level = flight_recorder::level(); level != 0) {
+        this->defines_ += "-DFLIGHT_RECORDER=" + std::to_string(level) + " ";
     }
     if (rtoptions.get_profiler_noc_events_enabled()) {
         // force profiler on if noc events are being profiled
