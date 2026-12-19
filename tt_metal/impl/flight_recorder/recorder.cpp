@@ -149,12 +149,6 @@ void start_devices(MetalEnvImpl& env, const std::vector<Device*>& devices) {
 
 void stop_devices() { readers().clear(); }
 
-void buffer_event(
-    std::string_view event, BufferType type, uint64_t address, uint64_t size, const AllocatorImpl* allocator) {
-    experimental::flight_recorder::instant(
-        event, {static_cast<uint64_t>(type), address, size, reinterpret_cast<uintptr_t>(allocator)});
-}
-
 void trace_recorded(const std::vector<TraceNode*>& nodes) {
     if (level() == 0) {
         return;

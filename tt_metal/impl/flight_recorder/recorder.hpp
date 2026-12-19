@@ -19,12 +19,9 @@
 #include <unordered_set>
 #include <vector>
 
-#include <tt-metalium/buffer_types.hpp>
-
 #include "impl/flight_recorder/stream.hpp"
 
 namespace tt::tt_metal {
-class AllocatorImpl;
 class Device;
 class IDevice;
 class MetalEnvImpl;
@@ -49,9 +46,6 @@ inline uint32_t level() {
 // Starts and stops one reader thread per chip. They do nothing when the recorder is off.
 void start_devices(MetalEnvImpl& env, const std::vector<Device*>& devices);
 void stop_devices();
-
-void buffer_event(
-    std::string_view event, BufferType type, uint64_t address, uint64_t size, const AllocatorImpl* allocator);
 
 // Writes the kernel bytes that the dispatcher sends before each launch of a trace.
 void trace_recorded(const std::vector<TraceNode*>& nodes);
