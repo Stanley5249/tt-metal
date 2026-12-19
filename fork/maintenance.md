@@ -89,7 +89,7 @@ Search the checked-out channel for a key to locate the patch.
 | wait for each ttsim core's profiler flush | `TT-SIM-PROFILER-SYNC` | `tt_metal/impl/profiler/tt_metal_profiler.cpp` |
 | place ttsim device zones on host time in Tracy | `TT-SIM-PROFILER-SYNC` | `tt_metal/impl/profiler/`, `llrt/llrt.cpp`, `impl/program/slow_dispatch.cpp`, `impl/host_api/tt_metal.cpp` |
 | place hardware device zones per chip and per read | `remote_clock_offset` | `tt_metal/impl/profiler/` |
-| on `stable` only: record every op, step, host event and chip clock into files of bounded size | `FLIGHT_RECORDER` | `tt_metal/impl/flight_recorder/`, `hw/inc/internal/profiler/flight_recorder.hpp`, `hw/inc/hostdev/flight_recorder.h`, `ttnn/core/flight_recorder.cpp`, with hooks in `brisc.cc`, `kernel_profiler.hpp`, `jit_build/build.cpp`, `distributed/`, `impl/allocator/`, `profiler_initializer.cpp` and `ttnn/api/ttnn/device_operation.hpp` |
+| on `stable` only: record every op, step, host event and chip clock into files of bounded size | `FLIGHT_RECORDER` | `tt_metal/impl/flight_recorder/`, `hw/inc/internal/profiler/flight_recorder.hpp`, `hw/inc/hostdev/flight_recorder.h`, `ttnn/core/flight_recorder.cpp`, with hooks in `brisc.cc`, `kernel_profiler.hpp`, `jit_build/build.cpp`, `distributed/`, `profiler_initializer.cpp` and `ttnn/api/ttnn/device_operation.hpp` |
 | discard device markers without reading them | `DiscardMeshDeviceProfilerResults` | `tt_metal/impl/profiler/`, `ttnn/cpp/ttnn-nanobind/device.cpp`, `ttnn/ttnn/` |
 | ship tt_transformers' `models/` for vLLM on ttsim | `model_params` | `setup.py`, `models/ttt_compat/tt/model_config.py` |
 | bundle the SFPI compiler and licenses | `BUNDLE_SFPI` | `setup.py`, `tt_metal/sfpi-licenses/` |
@@ -138,12 +138,13 @@ A stream is a series of files that only grow. A reader may copy rows at any time
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `TT_METAL_FLIGHT_RECORDER_LEVEL` | 1 | 1 records op times, engine counters and NoC words. 2 also times every blocking wait in data movement kernels and keeps the marks that kernels set. |
-| `TT_METAL_FLIGHT_RECORDER_MBPS` | 4 | Bytes per second that the host may read from each chip, in MB. |
-| `TT_METAL_FLIGHT_RECORDER_READ` | auto | `auto` reads as many time slots as the link and the rate allow, and `all` reads every slot. |
-| `TT_METAL_FLIGHT_RECORDER_HALVING_MB` | 0 | Halve that rate each time this many MB have been read, so a long run fits on a disk. 0 keeps the rate. |
 | `TT_METAL_FLIGHT_RECORDER_BUFFER_MB` | 64 | Most bytes that the files of a process hold. |
 
-Every core writes one record per op into a ring in DRAM, and a mark per trace replay into L1. BRISC firmware does this after it has reported that the core is done, so a record delays only the next launch on that core. The device never waits for the host. The host reads the marks of every replay, so every step has a time. It reads the records of random slots of 50 ms, and both chips use the same slots. Slots are chosen before anyone knows what runs in them, so averages over them are fair.
+Every core writes one record per op into a ring in DRAM, and a mark per trace replay into L1. BRISC firmware does this after it has reported that the core is done, so a record delays only the next launch on that core. The device never waits for the host. The host reads the marks and all new records every 50 ms.
+
+A ring holds a core's newest records, 8,192 or more with `TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT=5000`. When a chip records faster than its link carries, the reader skips to the newest records and counts the others as overwritten in the `telemetry` stream. The records after a skip have a higher `stretch`. Losses come at the busiest moments, so averages over a recording with many of them are not fair.
+
+When a chip stops answering, its reader writes an `unreadable` line with the last time it was read into `definitions.jsonl` and ends. The workload and the readers of other chips continue.
 
 A record starts when the dispatcher lets the op run. A core loads its next op while the one before still runs on other cores, so the launch message arrives too early to time anything.
 
