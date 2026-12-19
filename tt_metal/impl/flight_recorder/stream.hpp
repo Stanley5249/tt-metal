@@ -91,27 +91,12 @@ struct EventRow {
     static constexpr std::string_view COLUMNS = "start_ns:8 end_ns:8 args:4*8 thread:4 name:4 text:4 reserved:4";
 };
 
-// One part of a chip's time that the host chose to read, and what it got. Time that no row covers was left out on
-// purpose. Loss has counts of its own.
-struct ReadRow {
-    uint64_t begin;  // in the workers' cycles
-    uint64_t end;
-    uint32_t stretch;
-    uint32_t records;       // op records that arrived
-    uint32_t records_lost;  // chosen, but overwritten first or damaged
-    uint32_t opening;
-    uint32_t chip;
-    uint32_t reserved;  // keeps the row a multiple of 8 bytes
-    static constexpr std::string_view COLUMNS =
-        "begin:8 end:8 stretch:4 records:4 records_lost:4 opening:4 chip:4 reserved:4";
-};
-
 // What one chip and its reader did so far.
 struct TelemetryRow {
     uint64_t time_ns;
     uint64_t composed;      // records the cores wrote
     uint64_t read;          // records copied to the stream
-    uint64_t overwritten;   // chosen, but gone from the device before the host came
+    uint64_t overwritten;   // gone from the device before the host came, or skipped to keep up
     uint64_t invalid;       // failed the sequence or check test
     uint64_t read_ns;       // host time spent in device reads
     uint64_t busy_cycles;   // core time spent recording, summed over cores

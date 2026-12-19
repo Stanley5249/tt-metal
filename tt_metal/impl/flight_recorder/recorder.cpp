@@ -46,16 +46,6 @@ uint64_t env_number(const char* name, uint64_t fallback) {
     return value != nullptr && *value != '\0' ? std::strtoull(value, nullptr, 10) : fallback;
 }
 
-bool env_read_all() {
-    const char* value = std::getenv("TT_METAL_FLIGHT_RECORDER_READ");
-    const std::string_view share = value != nullptr ? value : "";
-    TT_FATAL(
-        share.empty() || share == "auto" || share == "all",
-        "TT_METAL_FLIGHT_RECORDER_READ must be auto or all, not {}",
-        share);
-    return share == "all";
-}
-
 std::vector<std::unique_ptr<ChipReader>>& readers() {
     static auto* const value = new std::vector<std::unique_ptr<ChipReader>>();
     return *value;
@@ -79,9 +69,6 @@ Recorder* Recorder::get() {
 }
 
 Recorder::Recorder(const std::filesystem::path& directory, size_t buffer_bytes) :
-    bytes_per_second(env_number("TT_METAL_FLIGHT_RECORDER_MBPS", 4) * 1'000'000),
-    halving_bytes(env_number("TT_METAL_FLIGHT_RECORDER_HALVING_MB", 0) * 1'000'000),
-    read_all(env_read_all()),
     definitions_(open((directory / "definitions.jsonl").c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600)),
     records(
         directory / "records",
@@ -93,8 +80,7 @@ Recorder::Recorder(const std::filesystem::path& directory, size_t buffer_bytes) 
     clocks(directory / "clocks", SMALL_FILE, 8),
     events(directory / "events", EVENT_FILE, EVENT_FILES),
     captures(directory / "captures", EVENT_FILE, EVENT_FILES),
-    telemetry(directory / "telemetry", SMALL_FILE, 8),
-    reads(directory / "reads", SMALL_FILE, 8) {
+    telemetry(directory / "telemetry", SMALL_FILE, 8) {
     TT_FATAL(definitions_ >= 0, "The flight recorder cannot write to {}", directory.string());
 }
 

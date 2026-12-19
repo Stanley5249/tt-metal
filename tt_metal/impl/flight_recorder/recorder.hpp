@@ -63,13 +63,6 @@ public:
     // Whether this is the first call for a program.
     bool is_new(uint64_t program);
 
-    // Bytes that each chip may be read per second, and after how many bytes that rate halves (0: never), so that a
-    // run of any length fits on a disk.
-    const uint64_t bytes_per_second;
-    const uint64_t halving_bytes;
-    // TT_METAL_FLIGHT_RECORDER_READ: "auto" reads as many random time slots as the link and the byte budget allow, and
-    // "all" reads every slot.
-    const bool read_all;
     uint8_t openings = 0;
     std::atomic<uint64_t> replays_submitted = 0;
 
@@ -95,8 +88,7 @@ public:
     Stream<EventRow> events;
     Stream<EventRow> captures;  // the events around the capture of a trace
     Stream<TelemetryRow> telemetry;
-    Stream<ReadRow> reads;
-    const std::array<StreamWriter*, 7> streams{&records, &replays, &clocks, &events, &captures, &telemetry, &reads};
+    const std::array<StreamWriter*, 6> streams{&records, &replays, &clocks, &events, &captures, &telemetry};
 };
 
 }  // namespace flight_recorder

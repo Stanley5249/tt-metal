@@ -9,7 +9,6 @@
 #include <algorithm>
 #include <bit>
 #include <chrono>
-#include <cmath>
 #include <cstring>
 #include <exception>
 #include <limits>
@@ -36,10 +35,9 @@ using ::flight_recorder::REPLAY_MARKS;
 namespace {
 
 constexpr uint64_t CLOCK_NS = 5'000'000;
-constexpr uint64_t SLOT_NS = 50'000'000;
-constexpr double PCIE_RATE = 1;          // bytes per ns, a guess until the first copy
-constexpr double ETHERNET_RATE = 0.01;   // the same for a chip that answers through another one
-constexpr double LINK_SHARE = 2.0 / 3;   // leave time for polls, clock readings and a faster workload
+constexpr uint64_t READ_NS = 50'000'000;
+constexpr double PCIE_RATE = 1;         // bytes per ns, a guess until the first copy
+constexpr double ETHERNET_RATE = 0.01;  // the same for a chip that answers through another one
 
 // The live halves of a Tensix wall clock, as seen over the NoC.
 constexpr uint64_t CLOCK_LOW_ADDRESS = 0xFFB121F0;
@@ -65,18 +63,6 @@ uint64_t extend(uint64_t known, uint32_t low) {
 uint64_t join(uint32_t high, uint32_t low) { return static_cast<uint64_t>(high) << 32 | low; }
 
 }  // namespace
-
-bool is_chosen(uint64_t slot, uint32_t level) {
-    // One half of each block of 2^level slots is chosen, then one half of that half, down to one slot.
-    for (uint32_t bit = level; bit-- > 0;) {
-        uint64_t hash = ((slot >> (bit + 1)) + bit + 1) * 0x9E3779B97F4A7C15;
-        hash = (hash ^ (hash >> 30)) * 0xBF58476D1CE4E5B9;
-        if (((hash >> 40) & 1) != ((slot >> bit) & 1)) {
-            return false;
-        }
-    }
-    return true;
-}
 
 ChipReader::ChipReader(Recorder& recorder, MetalEnvImpl& env, Device& device, uint8_t opening) :
     recorder_(recorder),
@@ -183,43 +169,26 @@ void ChipReader::run() {
 }
 
 void ChipReader::follow() {
-    uint64_t slot = 0;
     uint64_t polled_ns = now_ns();
-    // Nothing was skipped yet, so the chip is read from its first record.
-    bool reading = true;
-    stretch_ = ++stretches_;
-    segment_begin_ = sample_clock();
+    uint64_t seen = 0;
+    sample_clock();
     for (bool closing = false; !closing;) {
         {
             std::unique_lock lock(mutex_);
             closing = wake_.wait_for(lock, std::chrono::nanoseconds(CLOCK_NS), [this] { return stop_; });
         }
-        const uint64_t cycles = sample_clock();
-        if (now_ns() / SLOT_NS == slot && !closing) {
+        sample_clock();
+        if (now_ns() - polled_ns < READ_NS && !closing) {
             continue;
         }
-        slot = now_ns() / SLOT_NS;
         poll();
         const uint64_t now = now_ns();
-        update_level(now - polled_ns);
+        const auto bytes = static_cast<double>((telemetry_.composed - seen) * record_bytes_);
+        demand_ += (bytes / static_cast<double>(now - polled_ns) - demand_) * 0.2;
         polled_ns = now;
+        seen = telemetry_.composed;
         finish_replays(closing);
-        if (reading) {
-            // What the link cannot carry before the cores overwrite it would also cost the next slots their time.
-            const double part = 0.9 / (1 + demand_ / link_rate());
-            read_segment(static_cast<uint64_t>(ring_records_ * part), cycles);
-        }
-        const bool was_reading = reading;
-        reading = is_chosen(now_ns() / SLOT_NS, level_);
-        // Level 0 reads every slot, so a pass that ran into the next one must not leave a gap.
-        if (reading && !(was_reading && (level_ == 0 || now_ns() / SLOT_NS == slot))) {
-            poll();
-            stretch_ = ++stretches_;
-            segment_begin_ = stretch_begin_ = sample_clock();
-            for (Core& core : cores_) {
-                core.next = core.pushed;
-            }
-        }
+        read_new_records();
         telemetry_.time_ns = now;
         recorder_.telemetry.append(telemetry_);
         for (StreamWriter* stream : recorder_.streams) {
@@ -228,7 +197,7 @@ void ChipReader::follow() {
     }
 }
 
-uint64_t ChipReader::sample_clock() {
+void ChipReader::sample_clock() {
     const tt_cxy_pair target(chip_, cores_.front().virtual_core);
     const auto read = [&](uint64_t address) {
         uint32_t value = 0;
@@ -247,7 +216,6 @@ uint64_t ChipReader::sample_clock() {
     row.cycles = join(high, low);
     recorder_.clocks.append(row);
     clock_read_ns_ = row.after_ns;
-    return row.cycles;
 }
 
 std::vector<Progress> ChipReader::read_table(uint32_t row, uint32_t rows) {
@@ -333,26 +301,6 @@ void ChipReader::finish_replays(bool closing) {
     }
 }
 
-void ChipReader::update_level(uint64_t elapsed_ns) {
-    const uint64_t bytes = telemetry_.composed * record_bytes_ - seen_bytes_;
-    seen_bytes_ += bytes;
-    demand_ += (static_cast<double>(bytes) / static_cast<double>(elapsed_ns) - demand_) * 0.2;
-    const double budget = static_cast<double>(recorder_.bytes_per_second) * 1e-9;
-    if (recorder_.read_all) {
-        return;
-    }
-    double supply = budget;
-    if (recorder_.halving_bytes != 0) {
-        supply *= std::exp2(-static_cast<double>(copied_bytes_ / recorder_.halving_bytes));
-    }
-    supply = std::min(supply, link_rate() * LINK_SHARE);
-    const double needed = demand_ > supply ? std::log2(demand_ / std::max(supply, 1e-9)) : 0;
-    // Read more often only when clearly possible, so a demand near a boundary does not flip the level.
-    if (needed > level_ || needed < level_ - 1.3) {
-        level_ = static_cast<uint32_t>(std::min(std::ceil(needed), 30.0));
-    }
-}
-
 double ChipReader::link_rate() const {
     if (copied_bytes_ > 0) {
         return static_cast<double>(copied_bytes_) / copy_ns_;
@@ -369,13 +317,15 @@ void ChipReader::copy_from_dram(void* target, uint32_t bytes, uint32_t bank, uin
     telemetry_.read_ns += elapsed;
 }
 
-void ChipReader::read_segment(uint64_t limit, uint64_t now_cycles) {
+void ChipReader::read_new_records() {
+    // While the host copies, the cores overwrite. Of a backlog that the link cannot carry in time, read only the newest
+    // part, so that it arrives whole.
+    const auto limit = static_cast<uint64_t>(ring_records_ * 0.9 / (1 + demand_ / link_rate()));
     const auto begin = [&](const Core& core) {
         return std::max(core.next, core.pushed - std::min(core.pushed, limit));
     };
-    ReadRow read{.end = now_cycles, .opening = opening_, .chip = static_cast<uint32_t>(chip_)};
     if (std::ranges::any_of(cores_, [&](const Core& core) { return begin(core) != core.next; })) {
-        stretch_ = ++stretches_;
+        stretch_++;
         stretch_begin_ = 0;
         for (Core& core : cores_) {
             if (begin(core) != core.next) {
@@ -383,27 +333,22 @@ void ChipReader::read_segment(uint64_t limit, uint64_t now_cycles) {
                 const uint64_t slot = begin(core) % ring_records_;
                 copy_from_dram(&first, sizeof(first), core.bank, core.address + slot * record_bytes_);
                 stretch_begin_ = std::max(stretch_begin_, join(first.start_hi, first.start_lo));
-                read.records_lost += begin(core) - core.next;
+                telemetry_.overwritten += begin(core) - core.next;
                 core.next = begin(core);
             }
         }
-        segment_begin_ = std::max(segment_begin_, stretch_begin_);
     }
-    read.stretch = stretch_;
-    read.begin = segment_begin_;
     for (Core& core : cores_) {
         const uint64_t end = core.pushed;  // a retry polls, and what it finds belongs to the next read
-        read_records(core, core.next, end, stretch_begin_, read);
+        read_records(core, core.next, end);
         core.next = end;
         if (now_ns() - clock_read_ns_ > CLOCK_NS) {
             sample_clock();
         }
     }
-    segment_begin_ = now_cycles;
-    recorder_.reads.append(read);
 }
 
-void ChipReader::read_records(const Core& core, uint64_t begin, uint64_t end, uint64_t since, ReadRow& read) {
+void ChipReader::read_records(const Core& core, uint64_t begin, uint64_t end) {
     copy_.resize((end - begin) * record_bytes_);
     const auto record = [&](uint64_t index) { return copy_.data() + (index - begin) * record_bytes_; };
     const auto is_valid = [&](uint64_t index) {
@@ -448,12 +393,11 @@ void ChipReader::read_records(const Core& core, uint64_t begin, uint64_t end, ui
     for (uint64_t index = end; index-- > begin;) {
         if (!is_valid(index)) {
             (index < oldest ? telemetry_.overwritten : telemetry_.invalid)++;
-            read.records_lost++;
             continue;
         }
         RecordRow row{
             .index = static_cast<uint32_t>(index),
-            .stretch = read.stretch,
+            .stretch = stretch_,
             .opening = opening_,
             .chip = static_cast<uint8_t>(chip_),
             .x = static_cast<uint8_t>(core.logical.x),
@@ -462,14 +406,14 @@ void ChipReader::read_records(const Core& core, uint64_t begin, uint64_t end, ui
         // Records are in order, so counting back from the newest replay restores the number's high bits.
         replay -= static_cast<uint16_t>(replay - row.record.replay);
         row.replay = replay;
-        if (join(row.record.start_hi, row.record.start_lo) < since) {
+        if (join(row.record.start_hi, row.record.start_lo) < stretch_begin_) {
+            telemetry_.overwritten += index - begin + 1;  // as good as lost: the other cores have nothing this old
             break;
         }
         out -= row_bytes;
         std::memcpy(out, &row, sizeof(row));
         std::memcpy(out + sizeof(row), record(index) + sizeof(OpRecord), record_bytes_ - sizeof(OpRecord));
         telemetry_.read++;
-        read.records++;
     }
     recorder_.records.append(std::span(out, rows_.data() + rows_.size()));
 }

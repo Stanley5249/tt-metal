@@ -23,17 +23,11 @@ class Cluster;
 
 namespace tt::tt_metal::flight_recorder {
 
-// Whether a chip that reads one time slot in 2^level reads this one. Each choice is random, and a slot chosen at one
-// level is also chosen at every lower one, so chips that read at different rates still share slots.
-bool is_chosen(uint64_t slot, uint32_t level);
-
 // Copies one chip's op records to the host while the workload runs.
 //
-// Each core's ring in DRAM holds its latest records. Time is cut into slots, and the thread reads everything that all
-// cores recorded in some of them. The slots are the same on every chip and do not depend on what the chip runs, so
-// every moment of the workload has the same chance to be read, whether it belongs to a short step, a long one or none.
-// The thread never interprets
-// a record. Records that a core overwrote first are counted, never guessed.
+// Each core's ring in DRAM holds its latest records, and the thread reads all that is new every 50 ms. When a chip
+// records faster than its link carries, the cores overwrite some records first. The thread then skips ahead, and starts
+// a new stretch. It never interprets a record, and counts the lost ones instead of guessing them.
 class ChipReader {
 public:
     // Enables recording on every worker core of `device` and starts the thread. `opening` says which opening of the
@@ -50,7 +44,7 @@ private:
         CoreCoord virtual_core;
         uint32_t bank = 0;
         uint64_t address = 0;
-        uint64_t next = 0;  // the first record not read yet, or left out
+        uint64_t next = 0;      // the first record not read yet
         uint64_t composed = 0;  // 64-bit extensions of the device's counters
         uint64_t pushed = 0;
         uint32_t replay = 0;
@@ -61,17 +55,15 @@ private:
     void enable_cores(Device& device, uint64_t region, uint64_t region_bytes);
     void run();     // the thread: follows the chip until it stops or cannot be read any more
     void follow();  // throws when a read of the chip fails
-    uint64_t sample_clock();  // returns the chip's cycles
+    void sample_clock();
     void poll();
     std::vector<::flight_recorder::Progress> read_table(uint32_t row, uint32_t rows);
     // Writes a row for every replay that has ended.
     void finish_replays(bool closing);
-    // Reads what was recorded since the last call, but of each core no more than its newest `limit` records.
-    void read_segment(uint64_t limit, uint64_t now_cycles);
-    // Reads the records [begin, end) of a core, without those that started before the cycle `since`.
-    void read_records(const Core& core, uint64_t begin, uint64_t end, uint64_t since, ReadRow& read);
+    void read_new_records();
+    // Reads the records [begin, end) of a core, without those that started before the stretch.
+    void read_records(const Core& core, uint64_t begin, uint64_t end);
     void copy_from_dram(void* target, uint32_t bytes, uint32_t bank, uint64_t address);
-    void update_level(uint64_t elapsed_ns);
     // Bytes per ns that record copies get through the link to this chip.
     double link_rate() const;
 
@@ -85,16 +77,12 @@ private:
     uint32_t ring_records_ = 0;
     std::vector<Core> cores_;
 
-    uint32_t stretches_ = 0;
-    uint32_t stretch_ = 0;        // of the current segment
-    uint64_t segment_begin_ = 0;  // in cycles
+    uint32_t stretch_ = 0;  // rises when records were skipped
     // Ops that started earlier are left out of the stretch. A core with little work sends records late and its ring
     // reaches far back, so without this the stretch would begin with a few old ops and a long gap.
     uint64_t stretch_begin_ = 0;
-    uint32_t level_ = 0;                                         // one slot in 2^level_ is read
-    uint32_t next_replay_ = 1;                                   // replays before this one are finished
-    uint64_t seen_bytes_ = 0;                                    // record bytes at the last poll
-    double demand_ = 0;                                          // bytes that the cores record per ns
+    uint32_t next_replay_ = 1;  // replays before this one are finished
+    double demand_ = 0;         // bytes that the cores record per ns
     uint64_t copied_bytes_ = 0;
     uint64_t copy_ns_ = 0;
     uint64_t clock_read_ns_ = 0;
