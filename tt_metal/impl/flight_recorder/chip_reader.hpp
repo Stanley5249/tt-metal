@@ -59,7 +59,8 @@ private:
     };
 
     void enable_cores(Device& device, uint64_t region, uint64_t region_bytes);
-    void run();
+    void run();     // the thread: follows the chip until it stops or cannot be read any more
+    void follow();  // throws when a read of the chip fails
     uint64_t sample_clock();  // returns the chip's cycles
     void poll();
     std::vector<::flight_recorder::Progress> read_table(uint32_t row, uint32_t rows);

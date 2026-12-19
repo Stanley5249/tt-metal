@@ -11,9 +11,11 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <exception>
 #include <limits>
 
 #include <fmt/format.h>
+#include <nlohmann/json.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include <tt-metalium/experimental/flight_recorder.hpp>
 #include <tt_stl/assert.hpp>
@@ -163,6 +165,24 @@ void ChipReader::enable_cores(Device& device, uint64_t region, uint64_t region_b
 
 void ChipReader::run() {
     pthread_setname_np(pthread_self(), fmt::format("tt-flight-{}", chip_).c_str());
+    try {
+        follow();
+    } catch (const std::exception& error) {
+        // A remote chip that hangs makes every read throw after some seconds. The workload must outlive its recording,
+        // because the host still has to notice the hang and report it.
+        const nlohmann::json line{
+            {"kind", "unreadable"},
+            {"time_ns", now_ns()},
+            {"last_ns", clock_read_ns_},
+            {"opening", opening_},
+            {"chip", chip_},
+            {"text", error.what()}};
+        recorder_.define(line.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
+        log_error(tt::LogMetal, "Flight recorder: chip {} stopped answering, so its recording ends", chip_);
+    }
+}
+
+void ChipReader::follow() {
     uint64_t slot = 0;
     uint64_t polled_ns = now_ns();
     // Nothing was skipped yet, so the chip is read from its first record.
