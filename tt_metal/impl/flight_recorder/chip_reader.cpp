@@ -69,7 +69,8 @@ ChipReader::ChipReader(Recorder& recorder, MetalEnvImpl& env, Device& device, ui
     cluster_(env.get_cluster()),
     chip_(device.id()),
     opening_(opening),
-    record_bytes_(sizeof(OpRecord) * level()) {
+    record_bytes_(sizeof(OpRecord) * level()),
+    readings_(recorder, cluster_, device, opening) {
     const auto& hal = env.get_hal();
     control_address_ = hal.get_dev_addr(HalProgrammableCoreType::TENSIX, HalL1MemAddrType::PROFILER);
     telemetry_.opening = opening_;
@@ -178,6 +179,7 @@ void ChipReader::follow() {
             closing = wake_.wait_for(lock, std::chrono::nanoseconds(CLOCK_NS), [this] { return stop_; });
         }
         sample_clock();
+        readings_.poll(closing);
         if (now_ns() - polled_ns < READ_NS && !closing) {
             continue;
         }
@@ -344,6 +346,7 @@ void ChipReader::read_new_records() {
         core.next = end;
         if (now_ns() - clock_read_ns_ > CLOCK_NS) {
             sample_clock();
+            readings_.poll();
         }
     }
 }

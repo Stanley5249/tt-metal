@@ -35,6 +35,7 @@ namespace {
 
 constexpr size_t SMALL_FILE = 64 << 10;
 constexpr size_t EVENT_FILE = 2 << 20;
+constexpr size_t READING_FILE = 1 << 20;
 constexpr uint32_t EVENT_FILES = 4;      // for each of the two event streams
 constexpr size_t RECORD_FILE = 8 << 20;  // readers make one Parquet file of each
 // Request ids and other texts that never repeat must not grow the process, so the table starts over at this size. A
@@ -80,7 +81,8 @@ Recorder::Recorder(const std::filesystem::path& directory, size_t buffer_bytes) 
     clocks(directory / "clocks", SMALL_FILE, 8),
     events(directory / "events", EVENT_FILE, EVENT_FILES),
     captures(directory / "captures", EVENT_FILE, EVENT_FILES),
-    telemetry(directory / "telemetry", SMALL_FILE, 8) {
+    telemetry(directory / "telemetry", SMALL_FILE, 8),
+    readings(directory / "readings", READING_FILE, 8) {
     TT_FATAL(definitions_ >= 0, "The flight recorder cannot write to {}", directory.string());
 }
 

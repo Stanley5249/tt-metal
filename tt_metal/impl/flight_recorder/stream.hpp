@@ -107,6 +107,19 @@ struct TelemetryRow {
         "chip:4";
 };
 
+// Words of a block of device registers, exactly as one host read returned them. The {"kind": "source"} line of the
+// definitions says which registers these are. A block of more than eight words takes several rows with the same times.
+struct ReadingRow {
+    uint64_t before_ns;  // host clock around the read
+    uint64_t after_ns;
+    uint32_t source;
+    uint32_t first;  // place in the block of the row's first word
+    uint32_t opening;
+    uint32_t chip;
+    uint32_t words[8];  // zeros after the end of the block
+    static constexpr std::string_view COLUMNS = "before_ns:8 after_ns:8 source:4 first:4 opening:4 chip:4 word:8*4";
+};
+
 class StreamWriter {
 public:
     // Creates files that hold `file_bytes` each. Keeps the newest `kept_files`.

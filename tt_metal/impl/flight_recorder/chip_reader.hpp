@@ -15,6 +15,7 @@
 #include <tt-umd/types/cluster_descriptor_types.hpp>
 
 #include "hostdev/flight_recorder.h"
+#include "impl/flight_recorder/readings.hpp"
 #include "impl/flight_recorder/recorder.hpp"
 
 namespace tt {
@@ -76,6 +77,7 @@ private:
     uint64_t table_address_ = 0;
     uint32_t ring_records_ = 0;
     std::vector<Core> cores_;
+    Readings readings_;
 
     uint32_t stretch_ = 0;  // rises when records were skipped
     // Ops that started earlier are left out of the stretch. A core with little work sends records late and its ring

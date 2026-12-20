@@ -88,7 +88,8 @@ public:
     Stream<EventRow> events;
     Stream<EventRow> captures;  // the events around the capture of a trace
     Stream<TelemetryRow> telemetry;
-    const std::array<StreamWriter*, 6> streams{&records, &replays, &clocks, &events, &captures, &telemetry};
+    Stream<ReadingRow> readings;
+    const std::array<StreamWriter*, 7> streams{&records, &replays, &clocks, &events, &captures, &telemetry, &readings};
 };
 
 }  // namespace flight_recorder
