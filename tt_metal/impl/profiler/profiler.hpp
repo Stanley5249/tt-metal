@@ -9,7 +9,6 @@
 #include <cstddef>
 #include <filesystem>
 #include <map>
-#include <mutex>
 #include <optional>
 #include <set>
 #include <string>
@@ -23,8 +22,8 @@
 #include <tt-metalium/core_coord.hpp>
 #include "mesh_device.hpp"
 #include "profiler_optional_metadata.hpp"
+#include "impl/profiler/clock_anchor.hpp"
 #include "impl/profiler/profiler_types.hpp"
-#include "impl/profiler/simulator_clock.hpp"
 #include "tracy/TracyTTDevice.hpp"
 
 namespace tt::tt_metal {
@@ -114,18 +113,9 @@ private:
     // Per-core sync info used to make tracy context
     std::unordered_map<CoreCoord, SyncInfo> core_sync_info;
 
-    // TT-SIM-PROFILER-SYNC: simulator clock samples of the current device session, in the order taken. The mutex
-    // guards them, because dispatch threads sample while other threads may read or clear them.
-    std::mutex simulator_clock_samples_mutex;
-    std::vector<SimulatorClockSample> simulator_clock_samples;
-
-    // A remote hardware chip's host register reads return its Ethernet counter, not the worker counter that its
-    // markers use. Both run on one clock while the mesh is open, so this offset, Ethernet minus worker, is taken
-    // once right after the open sync and subtracted from every later read.
-    std::optional<int64_t> remote_clock_offset;
-
-    // Best of a few tear-free host reads of this device's wall clock, with the read's host time and latency
-    SimulatorClockSample readWallClock(int attempts, int64_t& latency);
+    // Reads of the chip's clock since mesh open, in order. The first one comes from the sync at mesh open.
+    std::vector<ClockAnchor> clock_anchors;
+    double host_time_per_cycle = 0.0;  // the slope of that sync
 
     // Storage for all core's control buffers
     std::unordered_map<CoreCoord, std::vector<uint32_t>> core_control_buffers;
@@ -371,11 +361,8 @@ public:
     // Update sync info for this device
     void setSyncInfo(const SyncInfo& sync_info);
 
-    // TT-SIM-PROFILER-SYNC: read the simulator clock of this device and record it with the host time
-    void sampleSimulatorClock();
-
-    // Measure remote_clock_offset against the worker fit that syncDeviceHost just took; no-op on other chips
-    void calibrateRemoteClock();
+    // Read this chip's clock next to the host's, so that Tracy can follow a clock that slowed since mesh open
+    void anchorClock();
 
     // Destroy tracy contexts
     void destroyTracyContexts();

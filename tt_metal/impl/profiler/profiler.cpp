@@ -28,6 +28,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
+#include <limits>
 
 #include <mutex>
 #include <unordered_map>
@@ -2393,9 +2394,7 @@ void DeviceProfiler::clearStateForDeviceReinit() {
     this->active_dram_buffer_per_core_risc_map.clear();
     this->dram_read_cursor_per_core_risc_map.clear();
     this->device_markers_per_core_risc_map.clear();
-    // TT-SIM-PROFILER-SYNC: a new session may restart the simulator clock
-    std::scoped_lock lock(simulator_clock_samples_mutex);
-    this->simulator_clock_samples.clear();
+    this->clock_anchors.clear();
 }
 
 void DeviceProfiler::resetActiveDramBufferIndices() {
@@ -2603,11 +2602,6 @@ void DeviceProfiler::readResults(
 
         resetControlBuffers(mesh_device, device, virtual_cores, force_slow_dispatch);
     }
-
-    // TT-SIM-PROFILER-SYNC: every marker read so far has an earlier tick than this sample
-    if (env_.get_rtoptions().get_simulator_enabled()) {
-        sampleSimulatorClock();
-    }
 #endif
 }
 
@@ -2680,43 +2674,13 @@ void DeviceProfiler::pushTracyDeviceResults(
         return;
     }
 
-    // TT-SIM-PROFILER-SYNC: on ttsim, markers go to Tracy as ns since Tracy's start, interpolated from the simulator
-    // clock samples, so one fixed context anchor serves every core and session. Hardware register anchors use
-    // the same map, with the per-chip sync slope outside the samples.
-    const bool on_simulator = env_.get_rtoptions().get_simulator_enabled();
-    std::vector<SimulatorClockSample> simulator_samples;
-    uint64_t clamped_markers = 0;
-    double hardware_host_per_tick = 0.0;
-    for (const auto& [core, info] : device_core_sync_info) {
-        if (info.frequency > 0) {
-            hardware_host_per_tick = 1.0 / (info.frequency * TracyGetTimerMul());
-            break;
-        }
-    }
-    auto simulator_tracy_ns = [&](uint64_t tick) {
-        bool clamped = false;
-        const double host_time = on_simulator
-            ? simulator_tick_to_host_time(simulator_samples, tick, clamped)
-            : hardware_tick_to_host_time(simulator_samples, tick, hardware_host_per_tick);
-        clamped_markers += clamped;
+    // With clock anchors, markers go to Tracy as ns since Tracy's start, so one fixed context serves every core.
+    const bool use_anchors = !clock_anchors.empty();
+    const auto anchored_tracy_ns = [&](uint64_t cycles) {
+        const double host_time = cycles_to_host_time(clock_anchors, cycles, host_time_per_cycle);
         return static_cast<uint64_t>(std::llround((host_time - TracyGetBaseTime()) * TracyGetTimerMul()));
     };
-    {
-        std::scoped_lock lock(simulator_clock_samples_mutex);
-        simulator_samples = simulator_clock_samples;
-    }
-    const bool use_samples = on_simulator || !simulator_samples.empty();
-    if (use_samples) {
-        if (on_simulator && simulator_samples.size() < 2) {
-            log_warning(
-                tt::LogMetal,
-                "Device {} has {} simulator clock samples, too few to place its {} markers on host time, so they are "
-                "not pushed to Tracy; the profiler CSV files keep them",
-                device_id,
-                simulator_samples.size(),
-                device_markers_vec.size());
-            return;
-        }
+    if (use_anchors) {
         setSyncInfo(SyncInfo(TracyGetBaseTime(), 0.0, 1.0));
     } else {
         // Each device has its own worker-to-host fit from syncDeviceHost.
@@ -2734,8 +2698,8 @@ void DeviceProfiler::pushTracyDeviceResults(
 
         const tracy::TTDeviceMarker& orig_marker = marker_ref.get();
         tracy::TTDeviceMarker marker_with_adjusted_timestamp;
-        const uint64_t adjusted_timestamp = use_samples ? simulator_tracy_ns(orig_marker.timestamp)
-                                                         : orig_marker.timestamp * this->freq_scale + this->shift;
+        const uint64_t adjusted_timestamp = use_anchors ? anchored_tracy_ns(orig_marker.timestamp)
+                                                        : orig_marker.timestamp * this->freq_scale + this->shift;
         if (adjusted_timestamp != orig_marker.timestamp) {
             marker_with_adjusted_timestamp = tracy::TTDeviceMarker(
                 orig_marker.runtime_host_id,
@@ -2768,124 +2732,67 @@ void DeviceProfiler::pushTracyDeviceResults(
             TracyTTPushEndMarker(device_tracy_contexts[device_core], marker_to_push);
         }
     }
-
-    if (clamped_markers != 0) {
-        log_warning(
-            tt::LogMetal,
-            "{} markers of device {} lie outside its simulator clock samples, so Tracy shows them at the nearest "
-            "sample",
-            clamped_markers,
-            device_id);
-    }
 #endif
 }
 
 void DeviceProfiler::setSyncInfo(const SyncInfo& sync_info) { device_sync_info = sync_info; }
 
-void DeviceProfiler::sampleSimulatorClock() {
+void DeviceProfiler::anchorClock() {
 #if defined(TRACY_ENABLE)
-    // TT-SIM-PROFILER-SYNC: ttsim serves 4-byte host reads of the wall clock registers on any Tensix tile, all with the
-    // chip's clock. The live high half (unlike the latched one at 0x1F8) lets read_split_counter avoid a torn read.
-    // Each read also advances the simulator by one tick.
-    if (!env_.get_rtoptions().get_simulator_enabled() && !env_.get_rtoptions().get_profiler_sync_enabled()) {
+    // ttsim's clock has no fixed rate in host time, so anchors say nothing there.
+    if (env_.get_rtoptions().get_simulator_enabled() || !env_.get_rtoptions().get_profiler_sync_enabled()) {
         return;
     }
-    const bool on_simulator = env_.get_rtoptions().get_simulator_enabled();
-    if (!on_simulator && std::none_of(device_core_sync_info.begin(), device_core_sync_info.end(), [](const auto& entry) {
-            return entry.second.frequency > 0;
-        })) {
-        // Hardware anchors extend the chip's open sync fit; without one, such as in accumulate mode, keep the
-        // existing placement.
-        return;
+    const auto fit =
+        std::ranges::find_if(device_core_sync_info, [](const auto& entry) { return entry.second.frequency > 0; });
+    if (fit == device_core_sync_info.end()) {
+        return;  // accumulate mode skips the sync at mesh open that the anchors extend
     }
-    const bool remote_hardware = !on_simulator && env_.get_cluster().get_cluster_desc()->is_chip_remote(device_id);
-    if (remote_hardware && !remote_clock_offset) {
-        // Without an offset, a remote read would place markers on the Ethernet counter; keep the open fit.
-        return;
-    }
+    const SyncInfo& info = fit->second;
 
-    // Holding the lock across the read keeps samples ordered by both host time and tick.
-    std::scoped_lock lock(simulator_clock_samples_mutex);
-    int64_t best_latency = 0;
-    SimulatorClockSample best = readWallClock(on_simulator ? 1 : 8, best_latency);
-    if (remote_hardware) {
-        best.device_time = static_cast<uint64_t>(static_cast<int64_t>(best.device_time) - *remote_clock_offset);
-    }
-    if (!on_simulator && simulator_clock_samples.empty()) {
-        for (const auto& [core, info] : device_core_sync_info) {
-            if (info.frequency > 0 && info.device_time < best.device_time && info.cpu_time < best.host_time) {
-                simulator_clock_samples.push_back({static_cast<int64_t>(info.cpu_time),
-                                                   static_cast<uint64_t>(info.device_time)});
-                break;
-            }
-        }
-    }
-    if (simulator_clock_samples.empty() || best.device_time > simulator_clock_samples.back().device_time) {
-        simulator_clock_samples.push_back(best);
-    }
-    if (!on_simulator) {
-        log_info(tt::LogMetal, "Profiler clock anchor device {}: host {}, device {}, read latency {} ns",
-                 device_id, best.host_time, best.device_time, best_latency * TracyGetTimerMul());
-    }
-
-#endif
-}
-
-SimulatorClockSample DeviceProfiler::readWallClock(int attempts, int64_t& latency) {
-    SimulatorClockSample best{};
-#if defined(TRACY_ENABLE)
-    constexpr uint64_t wall_clock_low_addr = 0xFFB121F0;
-    constexpr uint64_t wall_clock_high_addr = 0xFFB121F4;
+    constexpr int ATTEMPTS = 8;
+    constexpr uint64_t WALL_CLOCK_LOW = 0xFFB121F0;
+    constexpr uint64_t WALL_CLOCK_HIGH = 0xFFB121F4;  // the live half, not the latched one at 0x1F8
     const auto& cluster = env_.get_cluster();
     const tt_cxy_pair core(
         device_id, cluster.get_virtual_coordinate_from_logical_coordinates(device_id, {0, 0}, CoreType::WORKER));
-    auto read = [&](uint64_t addr) {
+    const auto read = [&](uint64_t address) {
         uint32_t value = 0;
-        cluster.read_reg(&value, core, addr);
+        cluster.read_reg(&value, core, address);
         return value;
     };
-    latency = INT64_MAX;
-    for (int attempt = 0; attempt < attempts; ++attempt) {
-        const int64_t host_before = TracyGetCpuTime();
+    ClockAnchor best{};
+    int64_t best_latency = std::numeric_limits<int64_t>::max();
+    for (int attempt = 0; attempt < ATTEMPTS; attempt++) {
         uint32_t high = 0;
         uint32_t low = 0;
+        const int64_t before = TracyGetCpuTime();
         kernel_profiler::read_split_counter(
-            [&] { return read(wall_clock_high_addr); }, [&] { return read(wall_clock_low_addr); }, high, low);
-        const int64_t host_after = TracyGetCpuTime();
-        if (host_after - host_before < latency) {
-            latency = host_after - host_before;
-            best = {host_before + latency / 2, (static_cast<uint64_t>(high) << 32) | low};
+            [&] { return read(WALL_CLOCK_HIGH); }, [&] { return read(WALL_CLOCK_LOW); }, high, low);
+        const int64_t latency = TracyGetCpuTime() - before;
+        if (latency < best_latency) {
+            best_latency = latency;
+            best = {.host_time = before + latency / 2, .cycles = marker_cycles(high, low)};
         }
     }
-#endif
-    return best;
-}
 
-void DeviceProfiler::calibrateRemoteClock() {
-#if defined(TRACY_ENABLE)
-    remote_clock_offset.reset();
-    if (env_.get_rtoptions().get_simulator_enabled() || !env_.get_rtoptions().get_profiler_sync_enabled() ||
-        !env_.get_cluster().get_cluster_desc()->is_chip_remote(device_id)) {
-        return;
-    }
-    for (const auto& [core, fit] : device_core_sync_info) {
-        if (fit.frequency <= 0) {
-            continue;
+    if (clock_anchors.empty()) {
+        host_time_per_cycle = 1.0 / (info.frequency * TracyGetTimerMul());
+        if (info.device_time < best.cycles && info.cpu_time < best.host_time) {
+            clock_anchors.push_back(
+                {.host_time = static_cast<int64_t>(info.cpu_time), .cycles = static_cast<uint64_t>(info.device_time)});
         }
-        int64_t latency = 0;
-        const SimulatorClockSample ethernet = readWallClock(8, latency);
-        const double worker = static_cast<double>(fit.device_time) +
-                              (static_cast<double>(ethernet.host_time) - static_cast<double>(fit.cpu_time)) *
-                                  fit.frequency * TracyGetTimerMul();
-        remote_clock_offset = static_cast<int64_t>(ethernet.device_time) - std::llround(worker);
-        log_info(
-            tt::LogMetal,
-            "Remote clock offset device {}: Ethernet minus worker {} cycles, read latency {} ns",
-            device_id,
-            *remote_clock_offset,
-            latency * TracyGetTimerMul());
-        return;
     }
+    if (clock_anchors.empty() || best.cycles > clock_anchors.back().cycles) {
+        clock_anchors.push_back(best);
+    }
+    log_info(
+        tt::LogMetal,
+        "Profiler clock anchor device {}: host {}, device {}, read latency {} ns",
+        device_id,
+        best.host_time,
+        best.cycles,
+        best_latency * TracyGetTimerMul());
 #endif
 }
 

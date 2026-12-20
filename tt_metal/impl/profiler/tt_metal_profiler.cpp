@@ -695,7 +695,7 @@ void ProfilerSync(MetalContext& ctx, ProfilerSyncState state) {
             profiler_state_manager->do_sync_on_close = false;
         }
         bool write_header = !closing;
-        for (auto& [device_id, profiler] : profiler_state_manager->device_profiler_map) {
+        for (const auto& [device_id, _] : profiler_state_manager->device_profiler_map) {
             auto* device = ctx.device_manager()->get_active_device(device_id);
             distributed::MeshDevice* mesh_device = nullptr;
             try {
@@ -706,29 +706,7 @@ void ProfilerSync(MetalContext& ctx, ProfilerSyncState state) {
             }
             syncDeviceHost(ctx, mesh_device, device, ProfilerStateManager::SYNC_CORE, write_header);
             write_header = false;
-            if (!closing) {
-                // The close fit regresses every sample since open, so only the open fit gives the offset.
-                profiler.calibrateRemoteClock();
-            }
-            profiler.freq_scale = 1.0;
-            profiler.shift = 0;
         }
-    }
-#endif
-}
-
-void SampleSimulatorClocks(MetalContext& ctx) {
-#if defined(TRACY_ENABLE)
-    auto& env = MetalEnvAccessor(ctx.get_env()).impl();
-    if (!env.get_rtoptions().get_simulator_enabled() || !getDeviceProfilerState(env)) {
-        return;
-    }
-    const std::unique_ptr<ProfilerStateManager>& profiler_state_manager = ctx.profiler_state_manager();
-    if (!profiler_state_manager) {
-        return;
-    }
-    for (auto& [device_id, profiler] : profiler_state_manager->device_profiler_map) {
-        profiler.sampleSimulatorClock();
     }
 #endif
 }
@@ -870,7 +848,7 @@ static void WaitForSimulatorProfilerFlush(
     }
     // BRISC reports a program done before its profiler flush, and ttsim advances only when the host
     // reads the device. Poll each core that started profiling until its flush lands; every read is
-    // one more simulation tick, the same ticks on every run. A fork workaround; fork/maintenance.md says when to retire it.
+    // one more simulation tick, the same ticks on every run. Remove this when upstream flushes before reporting.
     constexpr int maxSimulatorReads = 1000;
     const auto& hal = env.get_hal();
     for (const CoreCoord& core : virtual_cores) {
@@ -1291,10 +1269,8 @@ void ReadMeshDeviceProfilerResults(
         return;
     }
 
-    if (!env.get_rtoptions().get_simulator_enabled()) {
-        for (IDevice* device : mesh_device.get_devices()) {
-            profiler_state_manager->device_profiler_map.at(device->id()).sampleSimulatorClock();
-        }
+    for (IDevice* device : mesh_device.get_devices()) {
+        profiler_state_manager->device_profiler_map.at(device->id()).anchorClock();
     }
 
     for (auto* device : mesh_device.impl().get_devices()) {
