@@ -89,6 +89,7 @@ Search the checked-out channel for a key to locate the patch.
 | wait for each ttsim core's profiler flush | `TT-SIM-PROFILER-SYNC` | `tt_metal/impl/profiler/tt_metal_profiler.cpp` |
 | place ttsim device zones on host time in Tracy | `TT-SIM-PROFILER-SYNC` | `tt_metal/impl/profiler/`, `llrt/llrt.cpp`, `impl/program/slow_dispatch.cpp`, `impl/host_api/tt_metal.cpp` |
 | place hardware device zones per chip and per read | `remote_clock_offset` | `tt_metal/impl/profiler/` |
+| end the host queues below UMD's buffers | `eth_routing_buffers_start` | `tt_metal/impl/dispatch/system_memory_manager.cpp` up to v0.83, `cq_backing.cpp` from v0.85 |
 | on `stable` only: record every op, step, host event and chip clock into files of bounded size | `FLIGHT_RECORDER` | `tt_metal/impl/flight_recorder/`, `hw/inc/internal/profiler/flight_recorder.hpp`, `hw/inc/hostdev/flight_recorder.h`, `ttnn/core/flight_recorder.cpp`, with hooks in `brisc.cc`, `kernel_profiler.hpp`, `jit_build/build.cpp`, `distributed/`, `profiler_initializer.cpp` and `ttnn/api/ttnn/device_operation.hpp` |
 | discard device markers without reading them | `DiscardMeshDeviceProfilerResults` | `tt_metal/impl/profiler/`, `ttnn/cpp/ttnn-nanobind/device.cpp`, `ttnn/ttnn/` |
 | ship tt_transformers' `models/` for vLLM on ttsim | `model_params` | `setup.py`, `models/ttt_compat/tt/model_config.py` |
@@ -123,6 +124,14 @@ AICLK can drop under load. A single fit at mesh open can drift by hundreds of mi
 Tracy interpolates between anchors and uses the opening slope outside them. A midpoint can be off by half the logged read latency, about 4 µs over PCIe and up to a few hundred µs over Ethernet. Interpolation cannot recover rate changes between anchors.
 
 Sampling launches no kernel and writes no profiler buffer. Mid-run reads and discards reject active Metal trace capture. The final read at mesh close still works. Accumulate mode skips the opening sync and keeps the previous placement.
+
+### Host queues next to a remote chip
+
+UMD moves blocks of more than 1 KiB to and from a remote Wormhole chip through host buffers at `0x38000000`, 896 MiB into host channel 0. Upstream gives the whole 1 GiB of that channel to the command queue of the PCIe chip, so the buffers lie inside its completion queue.
+
+A large host read of chip 1 could then change a result of chip 0 that was on its way to the host. On an N300 with the recorder on, 2 of 1,024 tensor reads were wrong and 384 records were damaged. An Inkling server crashed twice after about 20 seconds. The profiler and DPRINT use the same read path.
+
+The patch ends the queues at the start of the buffers on every chip behind a PCIe chip that also serves remote ones. A cap for the PCIe chip alone is wrong, because its dispatch kernels use its own queue size for the chips they serve. `TT_METAL_CQ_SIZE_OVERRIDE` skips the patch, so keep its value times the number of queues at 939524096 or less. Remove the patch when upstream reserves the buffers.
 
 ### Flight recorder
 
@@ -160,7 +169,7 @@ FLIGHT_POINT(1);  // keeps the time since the op began, the last one if it runs 
 
 [tt-warm](https://github.com/Stanley5249/tt-warm) collects these files and answers questions about them.
 
-Decoding Gemma 4 from a trace on an N300, level 1 made a step 0.13% longer and level 2 0.5%. Inkling 2 Mini took 0.6% longer at level 1. Level 2 makes kernels larger. Binaries that no longer fit in the kernel config ring in L1 are sent again before each launch, which can cost more than the waits being measured. The `trace.launch` events show the bytes sent again for each op.
+Decoding Gemma 4 from a trace on an N300, level 1 made a step 0.13% longer and level 2 0.5%. Inkling 2 Mini took 0.6% longer at level 1. Servers of these models took 0.14% and 2.5% longer at level 1. Two thirds of the cost on the Inkling server comes from reading chip 1, which shares the Ethernet link with the model. Smaller reads cost about as much. Level 2 makes kernels larger. Binaries that no longer fit in the kernel config ring in L1 are sent again before each launch, which can cost more than the waits being measured. The `trace.launch` events show the bytes sent again for each op.
 
 The recorder uses the L1 and DRAM buffers of the marker profiler, so one process can run only one of them. It covers Tensix worker cores and leaves out Ethernet and dispatch cores.
 
