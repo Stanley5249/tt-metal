@@ -861,17 +861,16 @@ bool onlyProfileDispatchCores(const llrt::RunTimeOptions& rtoptions, const Profi
 }
 
 #if defined(TRACY_ENABLE)
-// TT-SIM-PROFILER-SYNC: on ttsim, waits until every profiling core has flushed, so a read or a reset of the
-// profiler buffers sees no flush in flight. Returns false and warns for each core that never finished.
-static bool WaitForSimulatorProfilerFlush(
+// On ttsim, waits until every profiling core has flushed, so a read of the profiler buffers sees no flush in flight.
+// Warns for each core that never finished.
+static void WaitForSimulatorProfilerFlush(
     MetalEnvImpl& env, IDevice* device, const std::vector<CoreCoord>& virtual_cores) {
     if (!env.get_rtoptions().get_simulator_enabled()) {
-        return true;
+        return;
     }
-    bool all_done = true;
     // BRISC reports a program done before its profiler flush, and ttsim advances only when the host
     // reads the device. Poll each core that started profiling until its flush lands; every read is
-    // one more simulation tick, the same ticks on every run. A fork workaround; fork/README.md says when to retire it.
+    // one more simulation tick, the same ticks on every run. A fork workaround; fork/maintenance.md says when to retire it.
     constexpr int maxSimulatorReads = 1000;
     const auto& hal = env.get_hal();
     for (const CoreCoord& core : virtual_cores) {
@@ -891,14 +890,12 @@ static bool WaitForSimulatorProfilerFlush(
             }
         }
         if (!is_core_done) {
-            all_done = false;
             std::string msg = fmt::format(
                 "Device profiling never finished on device {}, worker core {}, {}", device->id(), core.x, core.y);
             TracyMessageC(msg.c_str(), msg.size(), tracy::Color::Tomato3);
             log_warning(tt::LogMetal, "{}", msg);
         }
     }
-    return all_done;
 }
 
 // Shared implementation for reading device profiler results
@@ -1227,37 +1224,6 @@ DeviceProgramId DecodePerDeviceProgramID(uint32_t encoded_device_program_id) {
 }
 
 }  // namespace detail
-
-void DiscardMeshDeviceProfilerResults(distributed::MeshDevice& mesh_device) {
-#if defined(TRACY_ENABLE)
-    auto& ctx = mesh_device.impl().metal_context();
-    auto& env = mesh_device.impl().metal_env();
-    if (!getDeviceProfilerState(env)) {
-        return;
-    }
-    TT_ASSERT(mesh_device.is_initialized());
-    TT_FATAL(!getDeviceDebugDumpEnabled(env), "Profiler discard requires exclusive reader ownership");
-    // Check every queue before synchronizing any queue.
-    for (uint8_t cq_id = 0; cq_id < mesh_device.num_hw_cqs(); ++cq_id) {
-        TT_FATAL(!mesh_device.mesh_command_queue(cq_id).trace_id().has_value(),
-                 "Profiler discard is not supported during trace capture");
-    }
-    for (uint8_t cq_id = 0; cq_id < mesh_device.num_hw_cqs(); ++cq_id) {
-        mesh_device.mesh_command_queue(cq_id).finish();
-    }
-    for (IDevice* device : mesh_device.get_devices()) {
-        auto& profiler = ctx.profiler_state_manager()->device_profiler_map.at(device->id());
-        const auto cores = detail::getVirtualCoresForProfiling(ctx, device, ProfilerReadState::NORMAL);
-        // A flush still in flight would land after the reset and leak discarded markers into the next read.
-        TT_FATAL(detail::WaitForSimulatorProfilerFlush(env, device, cores),
-                 "Profiler discard found device {} still flushing", device->id());
-        profiler.discardResults(&mesh_device, device, cores);
-        if (!env.get_rtoptions().get_simulator_enabled()) {
-            profiler.sampleSimulatorClock();
-        }
-    }
-#endif
-}
 
 void ReadMeshDeviceProfilerResults(
     distributed::MeshDevice& mesh_device,
