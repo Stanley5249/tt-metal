@@ -387,7 +387,7 @@ void ChipReader::read_records(const Core& core, uint64_t begin, uint64_t end) {
     }
     rows_.clear();
     uint32_t replay = core.replay;
-    const size_t row_bytes = offsetof(RecordRow, record) + record_bytes_;
+    const size_t row_bytes = RECORD_ROW_EXTRA + record_bytes_;
     rows_.resize((end - begin) * row_bytes);
     std::byte* out = rows_.data() + rows_.size();
     for (uint64_t index = end; index-- > begin;) {
@@ -395,24 +395,31 @@ void ChipReader::read_records(const Core& core, uint64_t begin, uint64_t end) {
             (index < oldest ? telemetry_.overwritten : telemetry_.invalid)++;
             continue;
         }
-        RecordRow row{
+        RecordOrigin origin{
             .index = static_cast<uint32_t>(index),
             .stretch = stretch_,
             .opening = opening_,
             .chip = static_cast<uint8_t>(chip_),
             .x = static_cast<uint8_t>(core.logical.x),
             .y = static_cast<uint8_t>(core.logical.y)};
-        std::memcpy(&row.record, record(index), sizeof(row.record));
+        OpRecord op;
+        std::memcpy(&op, record(index), sizeof(op));
         // Records are in order, so counting back from the newest replay restores the number's high bits.
-        replay -= static_cast<uint16_t>(replay - row.record.replay);
-        row.replay = replay;
-        if (join(row.record.start_hi, row.record.start_lo) < stretch_begin_) {
+        replay -= static_cast<uint16_t>(replay - op.replay);
+        origin.replay = replay;
+        if (join(op.start_hi, op.start_lo) < stretch_begin_) {
             telemetry_.overwritten += index - begin + 1;  // as good as lost: the other cores have nothing this old
             break;
         }
         out -= row_bytes;
-        std::memcpy(out, &row, sizeof(row));
-        std::memcpy(out + sizeof(row), record(index) + sizeof(OpRecord), record_bytes_ - sizeof(OpRecord));
+        std::byte* to = out;
+        const auto put = [&](const void* from, size_t bytes) {
+            std::memcpy(to, from, bytes);
+            to += bytes;
+        };
+        put(&origin, sizeof(origin));
+        put(&op.program, sizeof(op.program));
+        put(record(index) + RECORD_TAIL, record_bytes_ - RECORD_TAIL);
         telemetry_.read++;
     }
     recorder_.records.append(std::span(out, rows_.data() + rows_.size()));
