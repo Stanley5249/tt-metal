@@ -26,6 +26,7 @@
 #include "command_queue_common.hpp"
 #include "system_memory_cq_interface.hpp"
 #include <tt-logger/tt-logger.hpp>
+#include <tt-umd/arch/wormhole_implementation.hpp>
 #include <tt-umd/types/cluster_descriptor_types.hpp>
 #include <tt-umd/types/xy_pair.hpp>
 #include "tt_metal/tools/profiler/tracy_debug_zones.hpp"
@@ -201,7 +202,14 @@ SystemMemoryManager::SystemMemoryManager(MetalEnvImpl& env, MetalContext& ctx, C
         uint32_t cq_size_override = std::stoi(std::string(cq_size_override_env));
         this->cq_size = cq_size_override;
     } else {
-        this->cq_size = env_.get_cluster().get_host_channel_size(mmio_device_id, channel) / num_hw_cqs;
+        uint32_t channel_size = env_.get_cluster().get_host_channel_size(mmio_device_id, channel);
+        if (env_.get_cluster().get_devices_controlled_by_mmio_device(mmio_device_id).size() > 1) {
+            // UMD moves data of remote chips through buffers in channel 0, which a queue there must not reach. The
+            // kernels on the MMIO chip use its queue size for every chip they serve, so all of them get the same.
+            channel_size =
+                std::min(channel_size, tt::umd::wormhole::get_host_address_params().eth_routing_buffers_start);
+        }
+        this->cq_size = channel_size / num_hw_cqs;
         if (env_.get_cluster().is_galaxy_cluster()) {
             // We put 4 galaxy devices per huge page since number of hugepages available is less than number of
             // devices.
