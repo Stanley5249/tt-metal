@@ -18,6 +18,7 @@
 
 #include "api/debug/waypoint.h"
 #include "hostdev/flight_recorder.h"
+#include "hostdev/split_counter.h"
 
 #if defined(COMPILE_FOR_BRISC) || defined(COMPILE_FOR_NCRISC) || defined(COMPILE_FOR_TRISC)
 
@@ -166,8 +167,12 @@ inline __attribute__((always_inline)) uint32_t reg_read32(uint32_t address) {
     return *reinterpret_cast<volatile tt_reg_ptr uint32_t*>(address);
 }
 
-// Reading the low half latches the high one.
-inline __attribute__((always_inline)) uint32_t clock_high() { return reg_read32(RISCV_DEBUG_REG_WALL_CLOCK_H); }
+// All 64 bits of the wall clock. Reading the low half also latches the high one for the next read, but that would be
+// torn if the compiler put a load in between, or if another RISC or the host read this tile's clock just then.
+inline __attribute__((always_inline)) void read_clock(uint32_t& high, uint32_t& low) {
+    constexpr uint32_t LIVE_HIGH = RISCV_DEBUG_REG_WALL_CLOCK_L + 4;
+    kernel_profiler::read_split_counter([] { return reg_read32(LIVE_HIGH); }, clock_low, high, low);
+}
 
 // The shift that fits `value` in 16 bits.
 inline uint32_t shift_for(uint32_t value) {
@@ -215,8 +220,9 @@ inline void write_to_dram(uint32_t source, uint32_t bank, uint32_t address, uint
 __attribute__((noinline)) void push(uint32_t row) {
     volatile tt_l1_ptr Control* c = control();
     const uint32_t ring_mask = c->ring_mask;
-    const uint32_t low = clock_low();
-    const uint32_t high = clock_high();
+    uint32_t high;
+    uint32_t low;
+    read_clock(high, low);
     noc_posted_writes_num_issued[noc_index] = NOC_STATUS_READ_REG(noc_index, NIU_MST_POSTED_WR_REQ_SENT);
     while (pushed != composed) {
         const uint32_t staged = pushed & (STAGING_RECORDS - 1);
@@ -295,8 +301,9 @@ inline __attribute__((always_inline)) void begin(volatile tt_l1_ptr launch_msg_t
 // The instruction cache is cold here, so this favors little code over few instructions. Register and L1 reads are slow
 // but overlap, so they come in groups before their values are needed.
 __attribute__((noinline)) void compose() {
-    const uint32_t now = clock_low();
-    const uint32_t now_hi = clock_high();
+    uint32_t now_hi;
+    uint32_t now;
+    read_clock(now_hi, now);
     const uint32_t is_enabled = control()->enabled;
     const uint32_t enables = launch_enables;
     if (enables == 0 || is_enabled != ENABLED) {
