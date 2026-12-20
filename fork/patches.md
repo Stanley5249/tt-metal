@@ -18,7 +18,7 @@ A worker and an Ethernet core can start counting at different times. A clock off
 
 Clock frequency can change under load. Tracy uses clock readings at profiler reads to update the mapping. The midpoint of a host read can be off by half its duration. Interpolation cannot recover frequency changes between readings.
 
-Device markers store only 44 clock bits. When reviewing `clock_anchor.hpp`, check both a run that starts after the counter has wrapped and a run that crosses the boundary. A full-width host reading and a truncated marker can differ by a whole clock period.
+Device markers store 44 clock bits. On Wormhole and Blackhole hardware, `marker_cycles` uses the high word read from the same core after capture to recover the latest matching timestamp. Read markers within one wrap period (about five hours at 1 GHz). With watcher NoC checks enabled or on a simulator, the profiler keeps the 44-bit value. Worker calibration cannot establish the exact placement of Ethernet zones.
 
 ## Simulator and older builds
 

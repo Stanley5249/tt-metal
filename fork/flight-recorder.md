@@ -21,6 +21,8 @@ A stream is a series of files that only grow. A reader may copy rows at any time
 
 ## Device records and loss
 
+Cores keep 48 bits of each timestamp. The host selects the matching time nearest the latest full chip clock sample. This assumes a distance below half a wrap period (about 39 hours at 1 GHz). Read the file header for column widths. The host now writes four bytes for `start_hi` where earlier builds wrote two.
+
 Every core writes one record per op into a ring in DRAM, and a mark per trace replay into L1. BRISC firmware does this after it has reported that the core is done, so a record delays only the next launch on that core. The device never waits for the host. The host reads the marks and all new records every 50 ms.
 
 A ring holds a core's newest records, 8,192 or more with `TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT=5000`. When a chip records faster than its link carries, the reader skips to the newest records and counts the others as overwritten in the `telemetry` stream. The records after a skip have a higher `stretch`. Losses come at the busiest moments, so averages over a recording with many of them are not fair.
