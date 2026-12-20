@@ -80,6 +80,25 @@ kernel_profiler::PacketTypes get_packet_type(uint32_t timer_id) {
         kernel_profiler::PROFILER_TIMER_PACKET_TYPE_MASK);
 }
 
+constexpr uint64_t WALL_CLOCK_LOW = 0xFFB121F0;
+constexpr uint64_t WALL_CLOCK_HIGH = 0xFFB121F4;  // the live half, not the latched one at 0x1F8
+
+// The high half of a core's wall clock, or 0 for a core whose clock stays unread: ttsim's clock moves when the host
+// reads it, and the watcher's check of host reads does not know the register.
+uint32_t read_clock_high(
+    MetalEnvImpl& env, const ChipId device_id, const CoreCoord& virtual_core, const HalProgrammableCoreType core_type) {
+    const auto& rtoptions = env.get_rtoptions();
+    const tt::ARCH arch = env.get_hal().get_arch();
+    if ((arch != tt::ARCH::WORMHOLE_B0 && arch != tt::ARCH::BLACKHOLE) || core_type == HalProgrammableCoreType::DRAM ||
+        rtoptions.get_simulator_enabled() ||
+        (rtoptions.get_watcher_enabled() && !rtoptions.watcher_noc_sanitize_disabled())) {
+        return 0;
+    }
+    uint32_t high = 0;
+    env.get_cluster().read_reg(&high, tt_cxy_pair(device_id, virtual_core), WALL_CLOCK_HIGH);
+    return high;
+}
+
 #if defined(TRACY_ENABLE)
 NOCDebugEvent make_noc_debug_event(
     const CoreCoord& src_core,
@@ -1582,6 +1601,8 @@ void DeviceProfiler::readRiscProfilerResults(
     };
 
     HalProgrammableCoreType CoreType = tt::llrt::get_core_type(env_, device_id, worker_core);
+    // Every marker in data_buffer is older than this read.
+    const uint32_t clock_high = read_clock_high(env_, device_id, worker_core, CoreType);
     int riscCount = 1;
 
     if (!rtoptions.get_profiler_trace_only() && CoreType == HalProgrammableCoreType::TENSIX) {
@@ -1709,7 +1730,7 @@ void DeviceProfiler::readRiscProfilerResults(
                                 uint64_t data_H = data_buffer.at(data_index);
                                 uint64_t data_L = data_buffer.at(data_index + 1);
                                 uint64_t data = (data_H << 32) | data_L;
-                                uint64_t timestamp = (static_cast<uint64_t>(time_H) << 32) | time_L;
+                                uint64_t timestamp = marker_cycles(time_H, time_L, clock_high);
                                 pre_sentinel_markers.push_back({timer_id, timestamp, data});
                             }
                             // Skip the data payload slot (4 slots total with the loop step).
@@ -1802,7 +1823,7 @@ void DeviceProfiler::readRiscProfilerResults(
                                     riscType,
                                     0,
                                     timer_id,
-                                    (uint64_t(time_H) << 32) | time_L);
+                                    marker_cycles(time_H, time_L, clock_high));
                             }
                         } break;
                         case kernel_profiler::ZONE_TOTAL: {
@@ -1820,7 +1841,7 @@ void DeviceProfiler::readRiscProfilerResults(
                                 riscType,
                                 sum,
                                 timer_id,
-                                (uint64_t(time_H) << 32) | time_L);
+                                marker_cycles(time_H, time_L, clock_high));
                             break;
                         }
                         case kernel_profiler::TS_DATA: {
@@ -1829,7 +1850,7 @@ void DeviceProfiler::readRiscProfilerResults(
                             index += kernel_profiler::PROFILER_L1_MARKER_UINT32_SIZE;
                             uint32_t data_H = data_buffer.at(index);
                             uint32_t data_L = data_buffer.at(index + 1);
-                            uint64_t timestamp = (uint64_t(time_H) << 32) | time_L;
+                            uint64_t timestamp = marker_cycles(time_H, time_L, clock_high);
                             uint64_t data = (uint64_t(data_H) << 32) | data_L;
 
                             readDeviceMarkerData(
@@ -1858,7 +1879,7 @@ void DeviceProfiler::readRiscProfilerResults(
                                 riscType,
                                 0,
                                 timer_id,
-                                (uint64_t(time_H) << 32) | time_L);
+                                marker_cycles(time_H, time_L, clock_high));
                             break;
                         }
                         case kernel_profiler::TS_DATA_16B: {
@@ -1876,7 +1897,7 @@ void DeviceProfiler::readRiscProfilerResults(
                             uint32_t trailer_H = data_buffer.at(index);
                             uint32_t trailer_L = data_buffer.at(index + 1);
 
-                            uint64_t timestamp = (uint64_t(time_H) << 32) | time_L;
+                            uint64_t timestamp = marker_cycles(time_H, time_L, clock_high);
                             uint64_t data = (uint64_t(data_H) << 32) | data_L;
                             uint64_t trailer = (uint64_t(trailer_H) << 32) | trailer_L;
 
@@ -2751,8 +2772,6 @@ void DeviceProfiler::anchorClock() {
     const SyncInfo& info = fit->second;
 
     constexpr int ATTEMPTS = 8;
-    constexpr uint64_t WALL_CLOCK_LOW = 0xFFB121F0;
-    constexpr uint64_t WALL_CLOCK_HIGH = 0xFFB121F4;  // the live half, not the latched one at 0x1F8
     const auto& cluster = env_.get_cluster();
     const tt_cxy_pair core(
         device_id, cluster.get_virtual_coordinate_from_logical_coordinates(device_id, {0, 0}, CoreType::WORKER));
@@ -2772,7 +2791,7 @@ void DeviceProfiler::anchorClock() {
         const int64_t latency = TracyGetCpuTime() - before;
         if (latency < best_latency) {
             best_latency = latency;
-            best = {.host_time = before + latency / 2, .cycles = marker_cycles(high, low)};
+            best = {.host_time = before + latency / 2, .cycles = static_cast<uint64_t>(high) << 32 | low};
         }
     }
 

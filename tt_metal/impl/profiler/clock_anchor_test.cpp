@@ -40,9 +40,23 @@ int main() {
     check("one anchor, before it", cycles_to_host_time(one, 3, 2.0), 34);
     check("one anchor, after it", cycles_to_host_time(one, 10, 2.0), 48);
 
-    // The read of chip 0 in a recorded run, whose markers began at 8,121,196,865,986 cycles 70 s earlier.
-    check("past 2^44", static_cast<double>(marker_cycles(5990, 4077531008)), 8138745589632.0);
-    check("below 2^44", static_cast<double>(marker_cycles(0xFFF, 0xFFFFFFFF)), 17592186044415.0);
+    // Markers carry 12 of the 32 high bits. The first is from chip 0 in a recorded run, 70 s older than its clock read.
+    const auto cycles = [](uint32_t high, uint32_t low, uint32_t clock_high) {
+        return static_cast<double>(marker_cycles(high, low, clock_high));
+    };
+    check("past 2^44", cycles(0x762, 4077531008, 0x1766), 5986.0 * 4294967296 + 4077531008);
+    check("same high half", cycles(0xFFF, 7, 0xFFF), 4095.0 * 4294967296 + 7);
+    check("clock not read", cycles(0x762, 5, 0), 1890.0 * 4294967296 + 5);
+
+    // A zone that starts 10 cycles before 2^44 and ends 10 after it, between two anchors at 1 host unit per cycle.
+    constexpr uint64_t WRAP = uint64_t{1} << 44;
+    const std::vector<ClockAnchor> wrap = {{1000, WRAP - 100}, {1200, WRAP + 100}};
+    const uint64_t start = marker_cycles(0xFFF, 0xFFFFFFF6, 0x1000);
+    const uint64_t end = marker_cycles(0, 10, 0x1000);
+    check("zone across 2^44", static_cast<double>(end) - static_cast<double>(start), 20);
+    check("start across 2^44", cycles_to_host_time(wrap, start, 1.0), 1090);
+    check("end across 2^44", cycles_to_host_time(wrap, end, 1.0), 1110);
+    check("decoded before the wrap", static_cast<double>(marker_cycles(0xFFF, 0xFFFFFFF6, 0xFFF)), WRAP - 10.0);
 
     if (failures == 0) {
         std::printf("clock anchor: all checks passed\n");

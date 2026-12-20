@@ -212,7 +212,7 @@ void syncDeviceHost(
     uint32_t preHostTime = 0;
     bool firstSample = true;
 
-    uint32_t deviceStartTime_H = sync_times[0] & 0xFFF;
+    uint32_t deviceStartTime_H = sync_times[0];
     uint32_t deviceStartTime_L = sync_times[1];
     preDeviceTime = deviceStartTime_L;
 
