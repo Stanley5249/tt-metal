@@ -27,6 +27,12 @@ Every core writes one record per op into a ring in DRAM, and a mark per trace re
 
 A ring holds a core's newest records, 8,192 or more with `TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT=5000`. When a chip records faster than its link carries, the reader skips to the newest records and counts the others as overwritten in the `telemetry` stream. The records after a skip have a higher `stretch`. Losses come at the busiest moments, so averages over a recording with many of them are not fair.
 
+### What precision survives
+
+BRISC packs one core's measurements before sending the record to DRAM. In `tt_metal/hw/inc/internal/profiler/flight_recorder.hpp`, `compose` selects the smallest right shift that fits the duration in 16 bits. Engine cycles, waits and kernel marks share that shift. NoC reads and writes share a separate shift based on the larger word count.
+
+For a shift of `s`, a stored value of `v` represents the inclusive range `v * 2^s` through `(v + 1) * 2^s - 1`. With a shift of 2, a stored wait of zero can mean 0 to 3 cycles. Apply this bound per core before summing. The stream preserves the shifts in `flags`. Lossless compression on the host cannot recover the discarded bits.
+
 ## Register samples
 
 `TT_METAL_FLIGHT_RECORDER_READ` adds a `readings` stream. Each row has the raw words of one read and the host time before and after it. `source` lines in `definitions.jsonl` give the tile, address and names of the words.

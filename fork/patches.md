@@ -5,6 +5,7 @@ Search the channel checkout for the symbol in each row. Compare the result with 
 | Type | Change | Source key |
 | --- | --- | --- |
 | Bug fix | Keep host command queues clear of [remote transfers](#remote-transfers) | `eth_routing_buffers_start` |
+| Bug fix | Keep a remote read on its own Ethernet core on stable | `fix_umd_read_buffer` |
 | Bug fix | Retry a split clock read if the high word changes while reading the low word | `read_wall_clock` |
 | Bug fix | Calibrate [each chip's worker clock](#hardware-timing) separately | `syncDeviceHost` |
 | Bug fix | Wait for each simulated core to finish writing markers after it reports completion | `WaitForSimulatorProfilerFlush` |
@@ -39,3 +40,11 @@ UMD moves blocks of more than 1 KiB to and from a remote Wormhole chip through h
 A large host read of chip 1 could then change a result of chip 0 that was on its way to the host. On an N300 with the recorder on, 2 of 1,024 tensor reads were wrong and 384 records were damaged. An Inkling server crashed twice after about 20 seconds. The profiler and DPRINT use the same read path.
 
 The patch ends the queues at the start of the buffers on every chip behind a PCIe chip that also serves remote ones. A cap for the PCIe chip alone is wrong, because its dispatch kernels use its own queue size for the chips they serve. `TT_METAL_CQ_SIZE_OVERRIDE` skips the patch, so keep its value times the number of queues at 939524096 or less. Remove the patch when upstream reserves the buffers.
+
+### Remote reads and queued writes
+
+[UMD #4279](https://github.com/tenstorrent/tt-umd/issues/4279) occurs inside the reserved region. Each Ethernet core has its own slots for transfers. A Wormhole read used core 0's slot even when another core handled the read. That could replace data waiting for core 0 to send. Limiting the command queue cannot prevent this overwrite.
+
+On stable, `fix_umd_read_buffer` in `tt_metal/third_party/CMakeLists.txt` compiles a copy of the UMD source with the same per-core address calculation as the write path. The submodule stays clean. When upgrading UMD, check `read_non_mmio` and drop the build fix once upstream selects the correct slot.
+
+To check the fix on a two-chip Wormhole simulator, queue a 128 KiB write to the remote chip. Immediately read 32 KiB from a different address with a distinct pattern. Flush, then compare the entire write. Vary the starting queue slot and check the same sequence with a flush before the read. A single passing iteration can miss the collision.
