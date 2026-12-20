@@ -39,23 +39,32 @@ static_assert(std::atomic<uint64_t>::is_always_lock_free);
 // Each row names its columns as "name:bytes" or "name:count*bytes", all unsigned, in the order of its fields. They go
 // into the file, so a reader has no copy of these structs. It must check that they add up to row_bytes.
 
-// One op on one core, as the core wrote it. The host adds where it came from.
-#define FLIGHT_RECORDER_RECORD_COLUMNS                                                                          \
-    "index:4 stretch:4 replay:4 opening:1 chip:1 x:1 y:1 sequence:2 check:2 program:4 replay_low:2 start_hi:2 " \
-    "start_lo:4 cycles:2 flags:2 fpu:2 sfpu:2 unpacker:2 packer:2 noc_read:2 noc_write:2"
-struct RecordRow {
+// One op on one core: where the record came from, and then the record without the fields that follow from the rest. The
+// reader has checked `sequence`, the low half of `index`, and `check`, the XOR of the record's other half-words. The
+// record's own `replay` is the low half of the full one. A checksum hardly compresses, so leaving these out makes
+// compressed files about 20% smaller.
+#define FLIGHT_RECORDER_RECORD_COLUMNS                                                              \
+    "index:4 stretch:4 replay:4 opening:1 chip:1 x:1 y:1 program:4 start_hi:2 start_lo:4 cycles:2 " \
+    "flags:2 fpu:2 sfpu:2 unpacker:2 packer:2 noc_read:2 noc_write:2"
+struct RecordOrigin {
     uint32_t index;    // number of the record in this core's lifetime
     uint32_t stretch;  // rises when the host skipped records, so equal numbers mean an unbroken run
-    uint32_t replay;   // the full number behind record.replay
+    uint32_t replay;   // the full number behind the record's
     uint8_t opening;   // which opening of the chip in this process
     uint8_t chip;
     uint8_t x;  // logical core
     uint8_t y;
-    ::flight_recorder::OpRecord record;
+};
+static_assert(sizeof(RecordOrigin) == 16);
+// The part of a record from start_hi on, with the waits of level 2, stays in one piece.
+constexpr size_t RECORD_TAIL = offsetof(::flight_recorder::OpRecord, start_hi);
+constexpr size_t RECORD_ROW_EXTRA = sizeof(RecordOrigin) + sizeof(::flight_recorder::OpRecord::program) - RECORD_TAIL;
+struct RecordRow {
+    std::byte bytes[RECORD_ROW_EXTRA + sizeof(::flight_recorder::OpRecord)];
     static constexpr std::string_view COLUMNS = FLIGHT_RECORDER_RECORD_COLUMNS;
 };
-struct WaitsRow : RecordRow {
-    ::flight_recorder::OpWaits waits;
+struct WaitsRow {
+    std::byte bytes[sizeof(RecordRow) + sizeof(::flight_recorder::OpWaits)];
     static constexpr std::string_view COLUMNS = FLIGHT_RECORDER_RECORD_COLUMNS " brisc:3*2 ncrisc:3*2 mark:10*2";
 };
 
