@@ -9,6 +9,32 @@ endif()
 
 add_subdirectory(umd)
 
+# tt-umd#4279: a read on one Ethernet core must not overwrite another core's queued write.
+# Build a corrected copy and leave the pinned submodule clean.
+function(fix_umd_read_buffer)
+    set(file remote_communication_legacy_firmware.cpp)
+    get_target_property(root tt-umd-base SOURCE_DIR)
+    set(original "${root}/src/tt_device/${file}")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${original}")
+    file(READ "${original}" source)
+    string(REPLACE
+        "eth_routing_buffers_start + resp_rd_ptr * max_block_size"
+        "eth_routing_buffers_start + (active_eth_core_idx * eth_interface_params_.cmd_buf_size + resp_rd_ptr) * max_block_size"
+        patched "${source}"
+    )
+    get_target_property(files tt-umd-base SOURCES)
+    list(FIND files "src/tt_device/${file}" index)
+    if(patched STREQUAL source OR index EQUAL -1)
+        message(FATAL_ERROR "Review tt-umd#4279 against the new UMD source and remove the fix if upstream covers it")
+    endif()
+    set(copy "${CMAKE_CURRENT_BINARY_DIR}/${file}")
+    file(CONFIGURE OUTPUT "${copy}" CONTENT "${patched}" @ONLY)
+    list(REMOVE_AT files ${index})
+    list(INSERT files ${index} "${copy}")
+    set_property(TARGET tt-umd-base PROPERTY SOURCES "${files}")
+endfunction()
+fix_umd_read_buffer()
+
 # Propagate ENABLE_TRACY into Tracy's option before add_subdirectory(tracy).
 # Tracy's add_subdirectory must always run: it creates Tracy::TracyClient, which many
 # targets link against unconditionally. With TRACY_ENABLE=OFF it becomes a no-op stub.
