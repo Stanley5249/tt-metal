@@ -1,0 +1,64 @@
+# Flight Recorder
+
+Use the recorder to follow a workload across many steps. Use the device profiler for the order of individual kernel zones. They share L1 and DRAM buffers, so choose one per process.
+
+## Capture a workload
+
+Set `TT_METAL_FLIGHT_RECORDER` to an existing directory. Each process then writes a folder `<pid>/` there:
+
+| File | Content |
+| --- | --- |
+| `<stream>.<number>` | Rows of one kind, such as op records, trace replays or host events. The header of each file names its columns as a numpy dtype. |
+| `definitions.jsonl` | Names of ops, traces and events, and the settings of each opened chip. |
+
+A stream is a series of files that only grow. A reader may copy rows at any time, also after the process crashed, and deletes the files it has finished. Without a reader, the process deletes its oldest files to stay inside the buffer size. `stream.hpp` and `hostdev/flight_recorder.h` define the rows.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `TT_METAL_FLIGHT_RECORDER_LEVEL` | 1 | 1 records op times, engine counters and NoC words. 2 also times every blocking wait in data movement kernels and keeps the marks that kernels set. |
+| `TT_METAL_FLIGHT_RECORDER_BUFFER_MB` | 64 | Most bytes that the files of a process hold. |
+| `TT_METAL_FLIGHT_RECORDER_READ` | none | Registers to read from the host and the milliseconds between reads, such as `firmware=100,dram=100,eth=100`. Wormhole only. |
+
+## Device records and loss
+
+Cores keep 48 bits of each timestamp. The host selects the matching time nearest the latest full chip clock sample. This assumes a distance below half a wrap period (about 39 hours at 1 GHz). Read the file header for column widths. The host now writes four bytes for `start_hi` where earlier builds wrote two.
+
+Every core writes one record per op into a ring in DRAM, and a mark per trace replay into L1. BRISC firmware does this after it has reported that the core is done, so a record delays only the next launch on that core. The device never waits for the host. The host reads the marks and all new records every 50 ms.
+
+A ring holds a core's newest records, 8,192 or more with `TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT=5000`. When a chip records faster than its link carries, the reader skips to the newest records and counts the others as overwritten in the `telemetry` stream. The records after a skip have a higher `stretch`. Losses come at the busiest moments, so averages over a recording with many of them are not fair.
+
+## Register samples
+
+`TT_METAL_FLIGHT_RECORDER_READ` adds a `readings` stream. Each row has the raw words of one read and the host time before and after it. `source` lines in `definitions.jsonl` give the tile, address and names of the words.
+
+| Group | Registers |
+| --- | --- |
+| `firmware` | The status block with clock, power, current, temperature and faults. The firmware updates it about every 100 ms. Its clock is about 14 MHz above the one that the cycle counter shows, and holds only for that moment. |
+| `dram` | The NoC counters of every DRAM tile, in words of 32 bytes |
+| `eth` | Words of 16 bytes that each active Ethernet channel sent and received |
+
+The counters wrap at 32 bits, so keep less than 4 seconds between reads. Reads every 100 ms left the Gemma 4 step time below unchanged within the spread between runs. Reads every 5 ms made it 2.7% longer.
+
+When a chip stops answering, its reader writes an `unreadable` line with the last time it was read into `definitions.jsonl` and ends. The workload and the readers of other chips continue.
+
+## Kernel marks
+
+A record starts when the dispatcher lets the op run. A core loads its next op while the one before still runs on other cores, so the launch message arrives too early to time anything.
+
+At level 2 a kernel on any RISC can set ten values per core and op, numbered 0 to 9. At level 1 both macros compile to nothing.
+
+```cpp
+{
+    FLIGHT_SPAN(0);  // adds the time until the end of this block
+    cb_wait_front(CB_WEIGHTS, 1);
+}
+FLIGHT_POINT(1);  // keeps the time since the op began, the last one if it runs again
+```
+
+[tt-warm](https://github.com/Stanley5249/tt-warm) collects these files and answers questions about them.
+
+## Overhead and coverage
+
+Decoding Gemma 4 from a trace on an N300, level 1 made a step 0.13% longer and level 2 0.5%. Inkling 2 Mini took 0.6% longer at level 1. Servers of these models took 0.14% and 2.5% longer at level 1. Two thirds of the cost on the Inkling server comes from reading chip 1, which shares the Ethernet link with the model. Smaller reads cost about as much. Level 2 makes kernels larger. Binaries that no longer fit in the kernel config ring in L1 are sent again before each launch, which can cost more than the waits being measured. The `trace.launch` events show the bytes sent again for each op.
+
+The recorder covers Tensix worker cores and leaves out Ethernet and dispatch cores.

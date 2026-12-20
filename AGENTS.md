@@ -1,6 +1,6 @@
 # Stanley5249/tt-metal agent rules
 
-See the [fork overview](fork/README.md) for packages and the [maintenance guide](fork/maintenance.md) for branches, patches, sync and releases. Run `just --list` for commands.
+See the [fork README](fork/README.md) for packages, branches and releases. Use the [patch index](fork/patches.md) when reviewing an upgrade. Run `just --list` for commands.
 
 Use the [`tenstorrent` skill](https://github.com/Stanley5249/tt-skills/blob/main/skills/tenstorrent/SKILL.md) for kernel diagnostics and hardware recovery.
 

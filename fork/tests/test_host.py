@@ -14,7 +14,9 @@ from sync import activated
 ROOT = Path(__file__).parents[2]
 TESTS = (
     "tt_metal/impl/profiler/split_counter_test.cpp",
-    "tt_metal/impl/profiler/simulator_clock_test.cpp",
+    "tt_metal/impl/profiler/clock_anchor_test.cpp"
+    if (ROOT / "tt_metal/impl/profiler/clock_anchor_test.cpp").is_file()
+    else "tt_metal/impl/profiler/simulator_clock_test.cpp",
 )
 
 
