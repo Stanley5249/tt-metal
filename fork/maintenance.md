@@ -148,10 +148,21 @@ A stream is a series of files that only grow. A reader may copy rows at any time
 | --- | --- | --- |
 | `TT_METAL_FLIGHT_RECORDER_LEVEL` | 1 | 1 records op times, engine counters and NoC words. 2 also times every blocking wait in data movement kernels and keeps the marks that kernels set. |
 | `TT_METAL_FLIGHT_RECORDER_BUFFER_MB` | 64 | Most bytes that the files of a process hold. |
+| `TT_METAL_FLIGHT_RECORDER_READ` | none | Registers to read from the host and the milliseconds between reads, such as `firmware=100,dram=100,eth=100`. Wormhole only. |
 
 Every core writes one record per op into a ring in DRAM, and a mark per trace replay into L1. BRISC firmware does this after it has reported that the core is done, so a record delays only the next launch on that core. The device never waits for the host. The host reads the marks and all new records every 50 ms.
 
 A ring holds a core's newest records, 8,192 or more with `TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT=5000`. When a chip records faster than its link carries, the reader skips to the newest records and counts the others as overwritten in the `telemetry` stream. The records after a skip have a higher `stretch`. Losses come at the busiest moments, so averages over a recording with many of them are not fair.
+
+`TT_METAL_FLIGHT_RECORDER_READ` adds a `readings` stream. Each row has the raw words of one read and the host time before and after it. `source` lines in `definitions.jsonl` give the tile, address and names of the words.
+
+| Group | Registers |
+| --- | --- |
+| `firmware` | The status block with clock, power, current, temperature and faults. The firmware updates it about every 100 ms. Its clock is about 14 MHz above the one that the cycle counter shows, and holds only for that moment. |
+| `dram` | The NoC counters of every DRAM tile, in words of 32 bytes |
+| `eth` | Words of 16 bytes that each active Ethernet channel sent and received |
+
+The counters wrap at 32 bits, so keep less than 4 seconds between reads. Reads every 100 ms left the Gemma 4 step time below unchanged within the spread between runs. Reads every 5 ms made it 2.7% longer.
 
 When a chip stops answering, its reader writes an `unreadable` line with the last time it was read into `definitions.jsonl` and ends. The workload and the readers of other chips continue.
 
