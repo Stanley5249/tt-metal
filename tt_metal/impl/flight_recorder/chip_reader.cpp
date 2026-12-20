@@ -60,7 +60,18 @@ uint64_t extend(uint64_t known, uint32_t low) {
     return known + static_cast<int32_t>(low - static_cast<uint32_t>(known));
 }
 
-uint64_t join(uint32_t high, uint32_t low) { return static_cast<uint64_t>(high) << 32 | low; }
+constexpr uint64_t join(uint32_t high, uint32_t low) { return static_cast<uint64_t>(high) << 32 | low; }
+
+// The time nearest to `clock` that has the 48 bits a core kept. The clock passes 2^48 cycles after about three days at
+// 1 GHz without a reset.
+constexpr uint64_t extend_time(uint64_t clock, uint16_t high, uint32_t low) {
+    const uint64_t ahead = join(high, low) - clock;
+    return clock + (static_cast<int64_t>(ahead << 16) >> 16);
+}
+static_assert(extend_time(join(0x00010, 500), 0x0010, 400) == join(0x00010, 400));
+static_assert(extend_time(join(0x30010, 500), 0x0010, 600) == join(0x30010, 600));
+static_assert(extend_time(join(0x10000, 500), 0xFFFF, 400) == join(0x0FFFF, 400));  // before the wrap, read after it
+static_assert(extend_time(join(0x0FFFF, 500), 0x0000, 400) == join(0x10000, 400));  // after the last clock sample
 
 }  // namespace
 
@@ -216,6 +227,7 @@ void ChipReader::sample_clock() {
         row.after_ns = now_ns();
     } while (read(CLOCK_HIGH_ADDRESS) != high);
     row.cycles = join(high, low);
+    clock_ = row.cycles;
     recorder_.clocks.append(row);
     clock_read_ns_ = row.after_ns;
 }
@@ -248,7 +260,7 @@ void ChipReader::poll() {
         core.pushed = extend(core.pushed, entry.pushed);
         core.replay = std::max(core.replay, entry.replay);
         core.busy = entry.busy;
-        core.last_end = join(entry.end_hi, entry.end_lo);
+        core.last_end = extend_time(clock_, entry.end_hi, entry.end_lo);
     }
     telemetry_.read_ns += now_ns() - start;
 }
@@ -285,9 +297,9 @@ void ChipReader::finish_replays(bool closing) {
                     next.end_hi = static_cast<uint16_t>(core.last_end >> 32);
                 }
                 ended = ended && next.replay == next_replay_ + 1;
-                replay.begin = std::min(replay.begin, join(mark.now_hi, mark.now_lo));
+                replay.begin = std::min(replay.begin, extend_time(clock_, mark.now_hi, mark.now_lo));
                 if (next.composed != mark.composed) {
-                    replay.end = std::max(replay.end, join(next.end_hi, next.end_lo));
+                    replay.end = std::max(replay.end, extend_time(clock_, next.end_hi, next.end_lo));
                     replay.records += next.composed - mark.composed;
                 }
             }
@@ -334,7 +346,7 @@ void ChipReader::read_new_records() {
                 OpRecord first;
                 const uint64_t slot = begin(core) % ring_records_;
                 copy_from_dram(&first, sizeof(first), core.bank, core.address + slot * record_bytes_);
-                stretch_begin_ = std::max(stretch_begin_, join(first.start_hi, first.start_lo));
+                stretch_begin_ = std::max(stretch_begin_, extend_time(clock_, first.start_hi, first.start_lo));
                 telemetry_.overwritten += begin(core) - core.next;
                 core.next = begin(core);
             }
@@ -410,7 +422,8 @@ void ChipReader::read_records(const Core& core, uint64_t begin, uint64_t end) {
         // Records are in order, so counting back from the newest replay restores the number's high bits.
         replay -= static_cast<uint16_t>(replay - op.replay);
         origin.replay = replay;
-        if (join(op.start_hi, op.start_lo) < stretch_begin_) {
+        const uint64_t start = extend_time(clock_, op.start_hi, op.start_lo);
+        if (start < stretch_begin_) {
             telemetry_.overwritten += index - begin + 1;  // as good as lost: the other cores have nothing this old
             break;
         }
@@ -422,6 +435,8 @@ void ChipReader::read_records(const Core& core, uint64_t begin, uint64_t end) {
         };
         put(&origin, sizeof(origin));
         put(&op.program, sizeof(op.program));
+        const auto start_hi = static_cast<uint32_t>(start >> 32);
+        put(&start_hi, sizeof(start_hi));
         put(record(index) + RECORD_TAIL, record_bytes_ - RECORD_TAIL);
         telemetry_.read++;
     }

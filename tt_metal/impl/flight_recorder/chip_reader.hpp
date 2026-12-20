@@ -88,6 +88,7 @@ private:
     uint64_t copied_bytes_ = 0;
     uint64_t copy_ns_ = 0;
     uint64_t clock_read_ns_ = 0;
+    uint64_t clock_ = 0;  // the last sample, which gives the cores' 48-bit times their high bits
     std::vector<std::byte> copy_;
     std::vector<std::byte> rows_;
     TelemetryRow telemetry_{};

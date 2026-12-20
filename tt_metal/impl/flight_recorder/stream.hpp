@@ -41,10 +41,10 @@ static_assert(std::atomic<uint64_t>::is_always_lock_free);
 
 // One op on one core: where the record came from, and then the record without the fields that follow from the rest. The
 // reader has checked `sequence`, the low half of `index`, and `check`, the XOR of the record's other half-words. The
-// record's own `replay` is the low half of the full one. A checksum hardly compresses, so leaving these out makes
-// compressed files about 20% smaller.
+// record's own `replay` and `start_hi` are the low halves of the full ones. A checksum hardly compresses, so leaving
+// these out makes compressed files about 20% smaller.
 #define FLIGHT_RECORDER_RECORD_COLUMNS                                                              \
-    "index:4 stretch:4 replay:4 opening:1 chip:1 x:1 y:1 program:4 start_hi:2 start_lo:4 cycles:2 " \
+    "index:4 stretch:4 replay:4 opening:1 chip:1 x:1 y:1 program:4 start_hi:4 start_lo:4 cycles:2 " \
     "flags:2 fpu:2 sfpu:2 unpacker:2 packer:2 noc_read:2 noc_write:2"
 struct RecordOrigin {
     uint32_t index;    // number of the record in this core's lifetime
@@ -56,9 +56,10 @@ struct RecordOrigin {
     uint8_t y;
 };
 static_assert(sizeof(RecordOrigin) == 16);
-// The part of a record from start_hi on, with the waits of level 2, stays in one piece.
-constexpr size_t RECORD_TAIL = offsetof(::flight_recorder::OpRecord, start_hi);
-constexpr size_t RECORD_ROW_EXTRA = sizeof(RecordOrigin) + sizeof(::flight_recorder::OpRecord::program) - RECORD_TAIL;
+// The part of a record from start_lo on, with the waits of level 2, stays in one piece.
+constexpr size_t RECORD_TAIL = offsetof(::flight_recorder::OpRecord, start_lo);
+constexpr size_t RECORD_ROW_EXTRA =
+    sizeof(RecordOrigin) + sizeof(::flight_recorder::OpRecord::program) + sizeof(uint32_t) - RECORD_TAIL;
 struct RecordRow {
     std::byte bytes[RECORD_ROW_EXTRA + sizeof(::flight_recorder::OpRecord)];
     static constexpr std::string_view COLUMNS = FLIGHT_RECORDER_RECORD_COLUMNS;
