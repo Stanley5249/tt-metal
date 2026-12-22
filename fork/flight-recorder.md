@@ -11,12 +11,12 @@ Set `TT_METAL_FLIGHT_RECORDER` to an existing directory. Each process then write
 | `<stream>.<number>` | Rows of one kind, such as op records, trace replays or host events. The header of each file names its columns as a numpy dtype. |
 | `definitions.jsonl` | Names of ops, traces and events, and the settings of each opened chip. |
 
-A stream is a series of files that only grow. A reader may copy rows at any time, also after the process crashed, and deletes the files it has finished. Without a reader, the process deletes its oldest files to stay inside the buffer size. `stream.hpp` and `hostdev/flight_recorder.h` define the rows.
+A stream is a series of files that only grow. Read the done flag before the row count so a writer finishing between reads cannot make a partial count look final. Remove a file only after copying its final rows. Without a reader, the process deletes its oldest files to stay inside the buffer size. `stream.hpp` and `hostdev/flight_recorder.h` define the rows.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `TT_METAL_FLIGHT_RECORDER_LEVEL` | 1 | 1 records op times, engine counters and NoC words. 2 also times every blocking wait in data movement kernels and keeps the marks that kernels set. |
-| `TT_METAL_FLIGHT_RECORDER_BUFFER_MB` | 64 | Most bytes that the files of a process hold. |
+| `TT_METAL_FLIGHT_RECORDER_BUFFER_MB` | 64 | Budget in MiB for core records per process, with a minimum of two files. Other streams have separate limits. |
 | `TT_METAL_FLIGHT_RECORDER_READ` | none | Registers to read from the host and the milliseconds between reads, such as `firmware=100,dram=100,eth=100`. Wormhole only. |
 
 ## Device records and loss
