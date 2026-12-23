@@ -489,6 +489,7 @@ def main():
                 tracy_dst = traces_dir / f"{cmd_short}{name_part}{timestamp}.tracy"
                 logger.info(f"Copying {tracy_src} to {tracy_dst}")
                 try:
+                    traces_dir.mkdir(parents=True, exist_ok=True)
                     copyfile(tracy_src, tracy_dst)
                     logger.info(f"Copied {tracy_src} to {tracy_dst}")
                 except Exception as e:
