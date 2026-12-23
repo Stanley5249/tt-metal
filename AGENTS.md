@@ -11,13 +11,10 @@ Use the [`tenstorrent` skill](https://github.com/Stanley5249/tt-skills/blob/main
 - The `fork` branch has no `pixi.toml`, so recipes that also run there use `pixi run --script` or the dev tools of the fork-owned `fork/pyproject.toml` workspace, never a channel's workspace.
 - Keep one launcher level: a recipe composes stages by dependencies and never calls `just`, and a script starts an environment's binary with `sync.activated()` instead of nesting `pixi run`.
 
-## Safety and approvals
-
-- Ask before pushing, before `fork/scripts/release.py publish`, before dispatching `fork-release`, and before changing GitHub workflows, releases, tags, or secrets.
-- Use ttsim, never real hardware, unless hardware is authorized: the pixi environment sets `TT_METAL_SIMULATOR`, and a bare script outside it can open the card.
-- Keep project dependencies inside pixi. Use CPU builds of torch.
-
 ## Common mistakes
 
+- The pixi environment sets `TT_METAL_SIMULATOR`, so its scripts run on ttsim. A script outside that environment opens the card.
+- Dispatching `fork-release` publishes a release with generated notes. It is not a dry run.
+- Install dependencies through pixi, with CPU builds of torch.
 - `uv run` in a channel's root syncs upstream's `pyproject.toml` and tries to build ttnn. Run fork scripts with `pixi run --script fork/scripts/<name>.py`.
 - `TT_BUILD_JOBS` above about 10 can run a workstation out of memory during the unity build.
