@@ -74,8 +74,8 @@ The default simulator is Wormhole. Set `TTSIM_ARCH=bh` for Blackhole. Lower `TT_
 
 From a clean channel with an `upstream` remote for tenstorrent/tt-metal and an authenticated GitHub CLI, run `pixi run --script fork/scripts/sync.py -- merge`. Append `--tag <tag>` for a specific upgrade.
 
-- Exit 2 means a merge conflict. Resolve it, commit the merge and rerun sync.
-- Keep the upstream SFPI and ttsim versions. If a patched simulator is pending, retry within the 48-hour window or follow the backfill instructions.
+- After a merge conflict, commit the resolution and rerun sync.
+- Keep the upstream SFPI and ttsim versions. If the patched simulator is missing, wait for its daily build or run that workflow.
 - Review the [patch index](patches.md) and inherited workflows. Run `just build && just link-ttsim && just ci`.
 
 ## Releases
@@ -88,6 +88,6 @@ just build
 pixi run --script fork/scripts/release.py prepare
 ```
 
-Preparation tests the installed wheel outside the checkout. Review `dist/<tag>/notes.md` and `fork-manifest.json`. Edit the generated notes before publication. Push the reviewed channel commit, then run `pixi run --script fork/scripts/release.py publish`. If publication fails, inspect the draft before retrying. Keep published tags and assets intact.
+Preparation tests the installed wheel outside the checkout. Review and edit `dist/<tag>/notes.md`. Push the reviewed channel commit, then run `pixi run --script fork/scripts/release.py publish`. If publication fails, delete a leftover draft before retrying. Keep published tags and assets intact.
 
-Dispatching [fork-release](../.github/workflows/fork-release.yaml) publishes with generated notes. Keep inherited workflows disabled. Sync and release stop on active or unregistered upstream workflows. If GitHub blocks all runs, recheck these workflows before enabling runs.
+Dispatching [fork-release](../.github/workflows/fork-release.yaml) publishes with generated notes. Keep inherited workflows disabled. Sync lists the active and new ones. If GitHub blocks all runs, recheck these workflows before enabling runs.

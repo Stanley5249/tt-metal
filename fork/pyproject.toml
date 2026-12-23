@@ -1,7 +1,7 @@
 # The fork's own Pixi workspace for checking fork/scripts and fork/tests. It is
 # fork-owned, so it is the same on the fork branch and both channels, unlike a
-# channel's pixi.toml, which builds tt-metal. The scripts still declare their
-# dependencies in PEP 723 headers and run with `pixi run --script`.
+# channel's pixi.toml, which builds tt-metal. The scripts need only Python and
+# run with `pixi run --script`.
 [project]
 name = "tt-metal-fork"
 version = "0.1.0"
@@ -10,8 +10,7 @@ requires-python = ">=3.12"
 dependencies = []
 
 [dependency-groups]
-# pydantic matches the scripts' PEP 723 headers; change both together.
-dev = ["pydantic>=2.14.4,<3", "pyrefly>=1.5.2,<2", "pytest>=9.2.0,<10"]
+dev = ["pyrefly>=1.5.2,<2", "pytest>=9.2.0,<10"]
 
 [tool.pixi.workspace]
 channels = ["conda-forge"]
