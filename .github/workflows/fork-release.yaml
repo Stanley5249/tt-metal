@@ -14,7 +14,6 @@ concurrency:
 
 jobs:
   # The build downloads and runs third-party code, so it gets no write access.
-  # GitHub hides drafts from it; publish checks the numbering again.
   prepare:
     runs-on: ubuntu-24.04
     timeout-minutes: 300
@@ -76,16 +75,13 @@ jobs:
           path: dist/
           retention-days: 7
 
-  # Runs no build code. It publishes the assets that prepare smoke-tested,
-  # after checking them against the manifest.
+  # Runs no build code. It publishes the assets that prepare smoke-tested.
   publish:
     needs: prepare
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: write
-      # sync.py lists the workflows, which a new tag must not trigger.
-      actions: read
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
