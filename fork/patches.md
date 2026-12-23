@@ -9,6 +9,7 @@ Search the channel checkout for the symbol in each row. Compare the result with 
 | Bug fix | Retry a split clock read if the high word changes while reading the low word | `read_wall_clock` |
 | Bug fix | Calibrate [each chip's worker clock](#hardware-timing) separately | `syncDeviceHost` |
 | Bug fix | Wait for each simulated core to finish writing markers after it reports completion | `WaitForSimulatorProfilerFlush` |
+| Bug fix | Create the Tracy viewer's trace folder when a capture is copied, not when TTNN is imported | `PROFILER_WASM_TRACES_DIR` |
 | Simulation | Use a nominal rate for ticks when the simulator has no measured clock | `profiler_aiclk_mhz` |
 | Feature | Record operations, host events and optional register samples on stable | [Flight Recorder](flight-recorder.md) |
 | Packaging | Include transformer models, SFPI, Tracy tools, viewer and licenses | `setup.py`, `BUNDLE_SFPI`, `tracy_licenses` |
