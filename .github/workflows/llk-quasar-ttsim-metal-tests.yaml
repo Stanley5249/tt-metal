@@ -1,0 +1,12 @@
+# No-op stub that registers this inherited path so it can be disabled.
+name: stub llk-quasar-ttsim-metal-tests
+on:
+  push:
+    branches: [register-inherited-workflows]
+permissions: {}
+jobs:
+  stub:
+    if: false
+    runs-on: ubuntu-24.04
+    steps:
+      - run: "true"
