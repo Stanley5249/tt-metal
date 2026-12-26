@@ -8,7 +8,7 @@
 name = "tt-metal"
 # The upstream tag this commit is based on; fork/scripts/sync.py moves it with
 # each merge.
-version = "0.85.0.dev20261213"
+version = "0.86.0.dev20261226"
 channels = ["conda-forge"]
 # The sysroot pin below needs glibc 2.34.
 platforms = [{ platform = "linux-64", glibc = "2.34" }]
@@ -59,7 +59,7 @@ mpc = "*"
 zstd = "*"
 # fork/scripts/sync.py moves this pin to the Stanley5249/ttsim build of
 # tt_metal/ttsim-version.
-ttsim = { url = "https://github.com/Stanley5249/ttsim/releases/download/v1.18.0-conda.1/ttsim-1.18.0%2Bconda.1-0.conda", sha256 = "003e1c1f79f202e9d094c44606e23628f78052161330c6baceb276f54989de3e" }
+ttsim = { url = "https://github.com/Stanley5249/ttsim/releases/download/v1.20.0-conda.1/ttsim-1.20.0%2Bconda.1-0.conda", sha256 = "45a8ceb5f40b349b74484db757deeeb427954ca62f48ed9d5d07918b4aafb510" }
 
 [feature.runtime.pypi-dependencies]
 # Tracy imports its viewer server during capture, including clean-wheel runs.
