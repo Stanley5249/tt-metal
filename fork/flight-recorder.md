@@ -63,7 +63,7 @@ At level 2 a kernel on any RISC can set ten values per core and op, numbered 0 t
 FLIGHT_POINT(1);  // keeps the time since the op began, the last one if it runs again
 ```
 
-[tt-warm](https://github.com/Stanley5249/tt-warm) collects these files and answers questions about them.
+[tt-pilot](https://github.com/Stanley5249/tt-pilot) collects these files and answers questions about them.
 
 ## Overhead and coverage
 
