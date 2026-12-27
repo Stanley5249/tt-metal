@@ -10,8 +10,8 @@
 
 #include <tt-metalium/experimental/flight_recorder.hpp>
 #include <tt-metalium/experimental/inspector.hpp>
-#include <tt-metalium/mesh_device.hpp>
-#include <tt-metalium/mesh_workload.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt_stl/reflection.hpp>
 
 #include "ttnn/tensor/tensor.hpp"
@@ -28,7 +28,7 @@ void define_op(
     const std::vector<Tensor>& inputs,
     const std::vector<Tensor>& outputs,
     const tt::tt_metal::Program& program,
-    distributed::MeshDevice& device);
+    tt::tt_metal::distributed::MeshDevice& device);
 
 // Records one enqueued op: args are the runtime id that device records carry, the program number, the trace id
 // plus one while a trace is captured, and whether the program cache hit.
@@ -39,7 +39,7 @@ void record_op(
     uint32_t runtime_id,
     bool cache_hit,
     tt::tt_metal::distributed::MeshWorkload& workload,
-    distributed::MeshDevice& device,
+    tt::tt_metal::distributed::MeshDevice& device,
     tt::tt_metal::distributed::MeshCommandQueue& queue,
     const Attributes& attributes,
     const TensorArgs& tensor_args,

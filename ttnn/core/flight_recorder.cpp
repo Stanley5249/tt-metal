@@ -45,7 +45,7 @@ void define_op(
     const std::vector<Tensor>& inputs,
     const std::vector<Tensor>& outputs,
     const tt::tt_metal::Program& program,
-    distributed::MeshDevice& device) {
+    tt::tt_metal::distributed::MeshDevice& device) {
     auto texts = nlohmann::json::object();
     for (const auto& [key, value] : attributes) {
         texts[key] = value.substr(0, MAX_ATTRIBUTE);

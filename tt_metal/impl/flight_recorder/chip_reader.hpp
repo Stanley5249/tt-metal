@@ -11,7 +11,7 @@
 #include <thread>
 #include <vector>
 
-#include <tt-metalium/core_coord.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-umd/types/cluster_descriptor_types.hpp>
 
 #include "hostdev/flight_recorder.h"

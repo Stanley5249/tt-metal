@@ -17,7 +17,7 @@
 #include <nlohmann/json.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include <tt-metalium/experimental/flight_recorder.hpp>
-#include <tt-metalium/program.hpp>
+#include <tt-metalium/workload/program.hpp>
 #include <tt_stl/assert.hpp>
 
 #include "device/device_impl.hpp"
