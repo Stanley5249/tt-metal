@@ -1,0 +1,96 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+//
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+// What the rest of tt-metal calls, and the process-wide state behind it. Events go through
+// tt-metalium/experimental/flight_recorder.hpp.
+
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <cstdlib>
+#include <filesystem>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+#include "impl/flight_recorder/stream.hpp"
+
+namespace tt::tt_metal {
+class Device;
+class IDevice;
+class MetalEnvImpl;
+struct TraceNode;
+
+namespace flight_recorder {
+
+// 0: off, 1: op times and engine counters, 2: also what the data movement kernels waited for, and the
+// marks that kernels set.
+inline uint32_t level() {
+    static const uint32_t value = [] {
+        const char* directory = std::getenv("TT_METAL_FLIGHT_RECORDER");
+        const char* level = std::getenv("TT_METAL_FLIGHT_RECORDER_LEVEL");
+        if (directory == nullptr || *directory == '\0') {
+            return 0u;
+        }
+        return level != nullptr && std::string_view(level) == "2" ? 2u : 1u;
+    }();
+    return value;
+}
+
+// Starts and stops one reader thread per chip. They do nothing when the recorder is off.
+void start_devices(MetalEnvImpl& env, const std::vector<Device*>& devices);
+void stop_devices();
+
+// Writes the kernel bytes that the dispatcher sends before each launch of a trace.
+void trace_recorded(const std::vector<TraceNode*>& nodes);
+
+// The one recorder of this process. It writes to <TT_METAL_FLIGHT_RECORDER>/<pid>/.
+class Recorder {
+public:
+    // Null when the recorder is off.
+    static Recorder* get();
+
+    // Returns the number that stands for `text` in events.
+    uint32_t string(std::string_view text);
+    // Appends one JSON object to definitions.jsonl.
+    void define(std::string_view line);
+    // Whether this is the first call for a program.
+    bool is_new(uint64_t program);
+
+    uint8_t openings = 0;
+    std::atomic<uint64_t> replays_submitted = 0;
+
+private:
+    struct TextHash {
+        using is_transparent = void;
+        size_t operator()(std::string_view s) const { return std::hash<std::string_view>{}(s); }
+    };
+
+    Recorder(const std::filesystem::path& directory, size_t buffer_bytes);
+    void append(std::string_view line);  // needs the mutex
+
+    int definitions_;
+    std::mutex mutex_;
+    uint32_t next_string_ = 0;
+    std::unordered_map<std::string, uint32_t, TextHash, std::equal_to<>> strings_;
+    std::unordered_set<uint64_t> programs_;
+
+public:
+    StreamWriter records;  // of RecordRow or WaitsRow
+    Stream<ReplayRow> replays;
+    Stream<ClockRow> clocks;
+    Stream<EventRow> events;
+    Stream<EventRow> captures;  // the events around the capture of a trace
+    Stream<TelemetryRow> telemetry;
+    Stream<ReadingRow> readings;
+    const std::array<StreamWriter*, 7> streams{&records, &replays, &clocks, &events, &captures, &telemetry, &readings};
+};
+
+}  // namespace flight_recorder
+}  // namespace tt::tt_metal

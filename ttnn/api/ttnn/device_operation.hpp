@@ -36,6 +36,7 @@
 #include "ttnn/operation_concepts.hpp"
 #include "ttnn/mesh_device_operation_utils.hpp"
 #include "ttnn/distributed/types.hpp"
+#include "ttnn/flight_recorder.hpp"
 #include "ttnn/device_operation_detail.hpp"
 #include "ttnn/compiled_program.hpp"
 #include <tt-metalium/experimental/kernel_config_buffer.hpp>
@@ -272,6 +273,7 @@ ttsl::optional_reference<tt::tt_metal::distributed::MeshCommandQueue> enqueue_me
     const typename mesh_device_operation_t::SpecSharedVariablesMap* spec_shared_variables,
     [[maybe_unused]] bool program_cache_hit = false,
     const tt::tt_metal::experimental::KernelConfigBuffer* kernel_config_buffer = nullptr) {
+    const uint64_t recorder_start_ns = flight_recorder::metal::enabled() ? flight_recorder::metal::now_ns() : 0;
     // Generate and set runtime_id for all programs (always, for dispatcher)
     auto runtime_id = ttnn::CoreIDs::instance().fetch_and_increment_device_operation_id();
     for (auto& [_, program] : workload.get_programs()) {
@@ -327,6 +329,20 @@ ttsl::optional_reference<tt::tt_metal::distributed::MeshCommandQueue> enqueue_me
     }
 
     ttnn::graph::track_mesh_workload_execution(workload, mesh_device, runtime_id);
+
+    if (recorder_start_ns != 0) {
+        flight_recorder::record_op(
+            get_operation_name<mesh_device_operation_t>(operation_attributes),
+            recorder_start_ns,
+            runtime_id,
+            program_cache_hit,
+            workload,
+            *mesh_device,
+            ttnn::core::current_mesh_command_queue(*mesh_device, cq_id),
+            operation_attributes,
+            tensor_args,
+            tensor_return_value);
+    }
 
     TracyOpMeshWorkload(
         mesh_device,
@@ -506,6 +522,7 @@ void create_and_cache_mesh_workload(
     tt::tt_metal::program_cache::detail::ProgramCache& program_cache,
     const ProgramCacheKey& program_key,
     const UseWorkload& use_workload) {
+    const flight_recorder::metal::Scope recorder_scope("op.build");
     auto created = create_mesh_workload<mesh_device_operation_t>(
         operation_attributes, tensor_args, tensor_return_value, mesh_device);
     ttsl::optional_reference<tt::tt_metal::distributed::MeshCommandQueue> enqueued_to;

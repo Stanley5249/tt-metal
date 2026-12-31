@@ -9,6 +9,7 @@
 #include <tt-metalium/execution/mesh_event.hpp>
 #include <tt-metalium/mesh/multihost/distributed_context.hpp>
 #include <tt-metalium/utils/program_cache.hpp>
+#include <tt-metalium/experimental/flight_recorder.hpp>
 #include <api/tt-metalium/experimental/pinned_memory.hpp>
 #include <api/tt-metalium/experimental/shard_data_transfer.hpp>
 #include <algorithm>
@@ -617,6 +618,7 @@ void MeshCommandQueueBase::enqueue_write_shards_nolock(
     if (tt::tt_metal::GraphTracker::instance().hook_write_to_device(&buffer)) {
         return;
     }
+    const experimental::flight_recorder::Scope recorder_scope("queue.write", {id_, buffer.size(), blocking});
     ScopedTransferStats transfer_stats(
         *this, HostTransferCategory::BufferWriteFastDispatch, shard_device_range(shard_data_transfers));
 
@@ -815,6 +817,7 @@ void MeshCommandQueueBase::enqueue_read_shards(
     const std::shared_ptr<MeshBuffer>& mesh_buffer,
     bool blocking) {
     auto lock = lock_api_function_();
+    const experimental::flight_recorder::Scope recorder_scope("queue.read", {id_, mesh_buffer->size(), blocking});
     this->enqueue_read_shards_nolock(shard_data_transfers, mesh_buffer, blocking);
 }
 

@@ -1,0 +1,446 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+//
+// SPDX-License-Identifier: Apache-2.0
+
+#include "impl/flight_recorder/chip_reader.hpp"
+
+#include <pthread.h>
+
+#include <algorithm>
+#include <bit>
+#include <chrono>
+#include <cstring>
+#include <exception>
+#include <limits>
+
+#include <fmt/format.h>
+#include <nlohmann/json.hpp>
+#include <tt-logger/tt-logger.hpp>
+#include <tt-metalium/experimental/flight_recorder.hpp>
+#include <tt_stl/assert.hpp>
+
+#include "device/device_impl.hpp"
+#include "impl/context/metal_env_impl.hpp"
+#include "llrt/hal.hpp"
+#include "llrt/tt_cluster.hpp"
+
+namespace tt::tt_metal::flight_recorder {
+
+using experimental::flight_recorder::now_ns;
+using ::flight_recorder::Control;
+using ::flight_recorder::OpRecord;
+using ::flight_recorder::Progress;
+using ::flight_recorder::REPLAY_MARKS;
+
+namespace {
+
+constexpr uint64_t CLOCK_NS = 5'000'000;
+constexpr uint64_t READ_NS = 50'000'000;
+constexpr double PCIE_RATE = 1;         // bytes per ns, a guess until the first copy
+constexpr double ETHERNET_RATE = 0.01;  // the same for a chip that answers through another one
+
+// The live halves of a Tensix wall clock, as seen over the NoC.
+constexpr uint64_t CLOCK_LOW_ADDRESS = 0xFFB121F0;
+constexpr uint64_t CLOCK_HIGH_ADDRESS = 0xFFB121F4;
+
+// Whether the XOR of all words, folded to `Word`, is zero.
+template <typename Word>
+bool is_intact(const std::byte* data, size_t bytes) {
+    uint32_t check = 0;
+    for (size_t i = 0; i < bytes; i += sizeof(uint32_t)) {
+        uint32_t word = 0;
+        std::memcpy(&word, data + i, sizeof(word));
+        check ^= word;
+    }
+    return static_cast<Word>(sizeof(Word) == sizeof(check) ? check : check ^ (check >> 16)) == 0;
+}
+
+// Follows a 32-bit counter of the device in 64 bits.
+uint64_t extend(uint64_t known, uint32_t low) {
+    return known + static_cast<int32_t>(low - static_cast<uint32_t>(known));
+}
+
+constexpr uint64_t join(uint32_t high, uint32_t low) { return static_cast<uint64_t>(high) << 32 | low; }
+
+// The time nearest to `clock` that has the 48 bits a core kept. The clock passes 2^48 cycles after about three days at
+// 1 GHz without a reset.
+constexpr uint64_t extend_time(uint64_t clock, uint16_t high, uint32_t low) {
+    const uint64_t ahead = join(high, low) - clock;
+    return clock + (static_cast<int64_t>(ahead << 16) >> 16);
+}
+static_assert(extend_time(join(0x00010, 500), 0x0010, 400) == join(0x00010, 400));
+static_assert(extend_time(join(0x30010, 500), 0x0010, 600) == join(0x30010, 600));
+static_assert(extend_time(join(0x10000, 500), 0xFFFF, 400) == join(0x0FFFF, 400));  // before the wrap, read after it
+static_assert(extend_time(join(0x0FFFF, 500), 0x0000, 400) == join(0x10000, 400));  // after the last clock sample
+
+}  // namespace
+
+ChipReader::ChipReader(Recorder& recorder, MetalEnvImpl& env, Device& device, uint8_t opening) :
+    recorder_(recorder),
+    cluster_(env.get_cluster()),
+    chip_(device.id()),
+    opening_(opening),
+    record_bytes_(sizeof(OpRecord) * level()),
+    readings_(recorder, cluster_, device, opening) {
+    const auto& hal = env.get_hal();
+    control_address_ = hal.get_dev_addr(HalProgrammableCoreType::TENSIX, HalL1MemAddrType::PROFILER);
+    telemetry_.opening = opening_;
+    telemetry_.chip = static_cast<uint32_t>(chip_);
+    const uint64_t region = hal.get_dev_addr(HalDramMemAddrType::PROFILER);
+    enable_cores(device, region, hal.get_dev_size(HalDramMemAddrType::PROFILER));
+    recorder.define(fmt::format(
+        R"({{"kind":"chip","time_ns":{},"opening":{},"chip":{},"cores":{},"ring_records":{},"aiclk_mhz":{}}})",
+        now_ns(),
+        opening_,
+        chip_,
+        cores_.size(),
+        ring_records_,
+        cluster_.get_device_aiclk(chip_)));
+    thread_ = std::thread([this] { run(); });
+}
+
+ChipReader::~ChipReader() {
+    {
+        std::scoped_lock lock(mutex_);
+        stop_ = true;
+    }
+    wake_.notify_all();
+    thread_.join();
+    log_info(
+        tt::LogMetal,
+        "Flight recorder chip {}: read {} of {} records, {} overwritten, {} invalid",
+        chip_,
+        telemetry_.read,
+        telemetry_.composed,
+        telemetry_.overwritten,
+        telemetry_.invalid);
+}
+
+void ChipReader::enable_cores(Device& device, uint64_t region, uint64_t region_bytes) {
+    const CoreCoord grid = device.logical_grid_size();
+    const uint32_t banks = device.num_dram_channels();
+    const auto count = static_cast<uint32_t>(grid.x * grid.y);
+    const uint32_t stride = count * sizeof(Progress);
+    const uint64_t table_bytes = uint64_t{stride} * (REPLAY_MARKS + 1);
+    const uint32_t rings = (count + banks - 1) / banks;  // in each bank, after the table
+    TT_FATAL(
+        region_bytes >= table_bytes + rings * record_bytes_ * 1024,
+        "The flight recorder needs a larger DRAM profiler region than {} bytes: set "
+        "TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT, and use a Tracy build",
+        region_bytes);
+    table_address_ = region;
+    ring_records_ = std::bit_floor(static_cast<uint32_t>((region_bytes - table_bytes) / rings / record_bytes_));
+    // An earlier process may have left rows that still look right.
+    const std::vector<std::byte> empty(table_bytes);
+    cluster_.write_dram_vec(empty.data(), static_cast<uint32_t>(table_bytes), chip_, 0, table_address_);
+    cluster_.dram_barrier(chip_);
+
+    for (uint32_t index = 0; index < count; index++) {
+        const CoreCoord logical{index % grid.x, index / grid.x};
+        const Core& core = cores_.emplace_back(Core{
+            .logical = logical,
+            .virtual_core = device.virtual_core_from_logical_core(logical, CoreType::WORKER),
+            .bank = index % banks,
+            .address = region + table_bytes + (uint64_t{index / banks} * ring_records_ * record_bytes_)});
+        const Control control{
+            .enabled = ::flight_recorder::ENABLED,
+            .ring_mask = ring_records_ - 1,
+            .ring_bank = core.bank,
+            .ring_address = static_cast<uint32_t>(core.address),
+            .table_address = static_cast<uint32_t>(table_address_ + index * sizeof(Progress)),
+            .table_stride = stride};
+        const auto write = [&](size_t from, size_t to) {
+            cluster_.write_core(
+                reinterpret_cast<const std::byte*>(&control) + from,
+                static_cast<uint32_t>(to - from),
+                tt_cxy_pair(chip_, core.virtual_core),
+                control_address_ + from);
+        };
+        write(offsetof(Control, ring_mask), offsetof(Control, go));
+        write(offsetof(Control, enabled), offsetof(Control, ring_mask));
+    }
+}
+
+void ChipReader::run() {
+    pthread_setname_np(pthread_self(), fmt::format("tt-flight-{}", chip_).c_str());
+    try {
+        follow();
+    } catch (const std::exception& error) {
+        // A remote chip that hangs makes every read throw after some seconds. The workload must outlive its recording,
+        // because the host still has to notice the hang and report it.
+        const nlohmann::json line{
+            {"kind", "unreadable"},
+            {"time_ns", now_ns()},
+            {"last_ns", clock_read_ns_},
+            {"opening", opening_},
+            {"chip", chip_},
+            {"text", error.what()}};
+        recorder_.define(line.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
+        log_error(tt::LogMetal, "Flight recorder: chip {} stopped answering, so its recording ends", chip_);
+    }
+}
+
+void ChipReader::follow() {
+    uint64_t polled_ns = now_ns();
+    uint64_t seen = 0;
+    sample_clock();
+    for (bool closing = false; !closing;) {
+        {
+            std::unique_lock lock(mutex_);
+            closing = wake_.wait_for(lock, std::chrono::nanoseconds(CLOCK_NS), [this] { return stop_; });
+        }
+        sample_clock();
+        readings_.poll(closing);
+        if (now_ns() - polled_ns < READ_NS && !closing) {
+            continue;
+        }
+        poll();
+        const uint64_t now = now_ns();
+        const auto bytes = static_cast<double>((telemetry_.composed - seen) * record_bytes_);
+        demand_ += (bytes / static_cast<double>(now - polled_ns) - demand_) * 0.2;
+        polled_ns = now;
+        seen = telemetry_.composed;
+        finish_replays(closing);
+        read_new_records();
+        telemetry_.time_ns = now;
+        recorder_.telemetry.append(telemetry_);
+        for (StreamWriter* stream : recorder_.streams) {
+            stream->turn_page(now);
+        }
+    }
+}
+
+void ChipReader::sample_clock() {
+    const tt_cxy_pair target(chip_, cores_.front().virtual_core);
+    const auto read = [&](uint64_t address) {
+        uint32_t value = 0;
+        cluster_.read_reg(&value, target, address);
+        return value;
+    };
+    ClockRow row{.opening = opening_, .chip = static_cast<uint32_t>(chip_)};
+    uint32_t high = 0;
+    uint32_t low = 0;
+    do {
+        high = read(CLOCK_HIGH_ADDRESS);
+        row.before_ns = now_ns();
+        low = read(CLOCK_LOW_ADDRESS);
+        row.after_ns = now_ns();
+    } while (read(CLOCK_HIGH_ADDRESS) != high);
+    row.cycles = join(high, low);
+    clock_ = row.cycles;
+    recorder_.clocks.append(row);
+    clock_read_ns_ = row.after_ns;
+}
+
+std::vector<Progress> ChipReader::read_table(uint32_t row, uint32_t rows) {
+    std::vector<Progress> table(rows * cores_.size());
+    const size_t stride = cores_.size() * sizeof(Progress);
+    cluster_.read_dram_vec(table.data(), static_cast<uint32_t>(rows * stride), chip_, 0, table_address_ + row * stride);
+    for (Progress& entry : table) {
+        if (!is_intact<uint32_t>(reinterpret_cast<const std::byte*>(&entry), sizeof(entry))) {
+            entry = {};  // the core was writing it
+        }
+    }
+    return table;
+}
+
+void ChipReader::poll() {
+    const uint64_t start = now_ns();
+    const std::vector<Progress> table = read_table(REPLAY_MARKS, 1);
+    for (size_t i = 0; i < cores_.size(); i++) {
+        Core& core = cores_[i];
+        const Progress& entry = table[i];
+        if (entry.composed == 0 && entry.replay == 0) {
+            continue;
+        }
+        const uint64_t composed = extend(core.composed, entry.composed);
+        telemetry_.composed += composed - core.composed;
+        telemetry_.busy_cycles += static_cast<uint32_t>(entry.busy - core.busy);
+        core.composed = composed;
+        core.pushed = extend(core.pushed, entry.pushed);
+        core.replay = std::max(core.replay, entry.replay);
+        core.busy = entry.busy;
+        core.last_end = extend_time(clock_, entry.end_hi, entry.end_lo);
+    }
+    telemetry_.read_ns += now_ns() - start;
+}
+
+void ChipReader::finish_replays(bool closing) {
+    const auto count = static_cast<uint32_t>(cores_.size());
+    uint32_t newest = 0;
+    for (uint32_t row = next_replay_ % REPLAY_MARKS;; row = next_replay_ % REPLAY_MARKS) {
+        // Two neighboring rows describe one replay. The newest row of any core says how far to look ahead.
+        const uint32_t rows = std::min<uint32_t>(REPLAY_MARKS - row, std::clamp(newest + 1 - next_replay_, 2u, 64u));
+        std::vector<Progress> table = read_table(row, rows);
+        if (rows == 1) {
+            const std::vector<Progress> wrapped = read_table(0, 1);
+            table.insert(table.end(), wrapped.begin(), wrapped.end());
+        }
+        const uint32_t before = next_replay_;
+        for (size_t at = 0; at + 2 * count <= table.size(); at += count, next_replay_++) {
+            ReplayRow replay{
+                .begin = std::numeric_limits<uint64_t>::max(),
+                .replay = next_replay_,
+                .opening = opening_,
+                .chip = static_cast<uint32_t>(chip_)};
+            bool arrived = true;
+            bool ended = true;
+            for (uint32_t i = 0; i < count; i++) {
+                const Progress& mark = table[at + i];
+                Progress next = table[at + count + i];
+                newest = std::max({newest, mark.replay, next.replay});
+                arrived = arrived && mark.replay == next_replay_;
+                if (next.replay != next_replay_ + 1 && closing) {
+                    const Core& core = cores_[i];  // the last replay ends with the workload
+                    next = {.replay = next_replay_ + 1, .composed = static_cast<uint32_t>(core.composed)};
+                    next.end_lo = static_cast<uint32_t>(core.last_end);
+                    next.end_hi = static_cast<uint16_t>(core.last_end >> 32);
+                }
+                ended = ended && next.replay == next_replay_ + 1;
+                replay.begin = std::min(replay.begin, extend_time(clock_, mark.now_hi, mark.now_lo));
+                if (next.composed != mark.composed) {
+                    replay.end = std::max(replay.end, extend_time(clock_, next.end_hi, next.end_lo));
+                    replay.records += next.composed - mark.composed;
+                }
+            }
+            if (arrived && ended) {
+                recorder_.replays.append(replay);
+            } else if (newest <= next_replay_ + 1) {
+                return;  // it still runs
+            }
+        }
+        if (next_replay_ == before) {
+            return;
+        }
+    }
+}
+
+double ChipReader::link_rate() const {
+    if (copied_bytes_ > 0) {
+        return static_cast<double>(copied_bytes_) / copy_ns_;
+    }
+    return cluster_.get_associated_mmio_device(chip_) == chip_ ? PCIE_RATE : ETHERNET_RATE;
+}
+
+void ChipReader::copy_from_dram(void* target, uint32_t bytes, uint32_t bank, uint64_t address) {
+    const uint64_t start = now_ns();
+    cluster_.read_dram_vec(target, bytes, chip_, bank, address);
+    const uint64_t elapsed = now_ns() - start;
+    copied_bytes_ += bytes;
+    copy_ns_ += elapsed;
+    telemetry_.read_ns += elapsed;
+}
+
+void ChipReader::read_new_records() {
+    // While the host copies, the cores overwrite. Of a backlog that the link cannot carry in time, read only the newest
+    // part, so that it arrives whole.
+    const auto limit = static_cast<uint64_t>(ring_records_ * 0.9 / (1 + demand_ / link_rate()));
+    const auto begin = [&](const Core& core) {
+        return std::max(core.next, core.pushed - std::min(core.pushed, limit));
+    };
+    if (std::ranges::any_of(cores_, [&](const Core& core) { return begin(core) != core.next; })) {
+        stretch_++;
+        stretch_begin_ = 0;
+        for (Core& core : cores_) {
+            if (begin(core) != core.next) {
+                OpRecord first;
+                const uint64_t slot = begin(core) % ring_records_;
+                copy_from_dram(&first, sizeof(first), core.bank, core.address + slot * record_bytes_);
+                stretch_begin_ = std::max(stretch_begin_, extend_time(clock_, first.start_hi, first.start_lo));
+                telemetry_.overwritten += begin(core) - core.next;
+                core.next = begin(core);
+            }
+        }
+    }
+    for (Core& core : cores_) {
+        const uint64_t end = core.pushed;  // a retry polls, and what it finds belongs to the next read
+        read_records(core, core.next, end);
+        core.next = end;
+        if (now_ns() - clock_read_ns_ > CLOCK_NS) {
+            sample_clock();
+            readings_.poll();
+        }
+    }
+}
+
+void ChipReader::read_records(const Core& core, uint64_t begin, uint64_t end) {
+    copy_.resize((end - begin) * record_bytes_);
+    const auto record = [&](uint64_t index) { return copy_.data() + (index - begin) * record_bytes_; };
+    const auto is_valid = [&](uint64_t index) {
+        uint16_t sequence = 0;
+        std::memcpy(&sequence, record(index), sizeof(sequence));
+        return sequence == static_cast<uint16_t>(index) && is_intact<uint16_t>(record(index), record_bytes_);
+    };
+    const auto copy = [&] {
+        for (uint64_t index = begin; index < end;) {
+            const uint64_t slot = index % ring_records_;
+            const uint64_t count = std::min(end - index, ring_records_ - slot);
+            copy_from_dram(
+                record(index),
+                static_cast<uint32_t>(count * record_bytes_),
+                core.bank,
+                core.address + slot * record_bytes_);
+            index += count;
+        }
+        for (uint64_t index = begin; index < end; index++) {
+            if (!is_valid(index)) {
+                return false;
+            }
+        }
+        return true;
+    };
+    if (begin == end) {
+        return;
+    }
+    uint64_t oldest = 0;  // what the core had not overwritten when the copy was done
+    if (!copy()) {
+        poll();
+        oldest = core.composed - std::min<uint64_t>(core.composed, ring_records_);
+        if (oldest <= begin) {
+            copy();  // the core's progress may become visible before its records do
+        }
+    }
+    rows_.clear();
+    uint32_t replay = core.replay;
+    const size_t row_bytes = RECORD_ROW_EXTRA + record_bytes_;
+    rows_.resize((end - begin) * row_bytes);
+    std::byte* out = rows_.data() + rows_.size();
+    for (uint64_t index = end; index-- > begin;) {
+        if (!is_valid(index)) {
+            (index < oldest ? telemetry_.overwritten : telemetry_.invalid)++;
+            continue;
+        }
+        RecordOrigin origin{
+            .index = static_cast<uint32_t>(index),
+            .stretch = stretch_,
+            .opening = opening_,
+            .chip = static_cast<uint8_t>(chip_),
+            .x = static_cast<uint8_t>(core.logical.x),
+            .y = static_cast<uint8_t>(core.logical.y)};
+        OpRecord op;
+        std::memcpy(&op, record(index), sizeof(op));
+        // Records are in order, so counting back from the newest replay restores the number's high bits.
+        replay -= static_cast<uint16_t>(replay - op.replay);
+        origin.replay = replay;
+        const uint64_t start = extend_time(clock_, op.start_hi, op.start_lo);
+        if (start < stretch_begin_) {
+            telemetry_.overwritten += index - begin + 1;  // as good as lost: the other cores have nothing this old
+            break;
+        }
+        out -= row_bytes;
+        std::byte* to = out;
+        const auto put = [&](const void* from, size_t bytes) {
+            std::memcpy(to, from, bytes);
+            to += bytes;
+        };
+        put(&origin, sizeof(origin));
+        put(&op.program, sizeof(op.program));
+        const auto start_hi = static_cast<uint32_t>(start >> 32);
+        put(&start_hi, sizeof(start_hi));
+        put(record(index) + RECORD_TAIL, record_bytes_ - RECORD_TAIL);
+        telemetry_.read++;
+    }
+    recorder_.records.append(std::span(out, rows_.data() + rows_.size()));
+}
+
+}  // namespace tt::tt_metal::flight_recorder

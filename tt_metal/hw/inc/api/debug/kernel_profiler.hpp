@@ -1232,3 +1232,13 @@ __attribute__((noinline)) void trace_only_init() {
 
 #endif
 #endif
+
+// The flight recorder replaces the hooks above; see internal/profiler/flight_recorder.hpp.
+#define FLIGHT_RECORDER_IDLE()
+#define FLIGHT_RECORDER_GO()
+// Marks for kernels, 0 to 9, shared by all kernels of a core. Only level 2 of the recorder builds them in.
+#define FLIGHT_SPAN(mark)   // adds the time from here to the end of the block
+#define FLIGHT_POINT(mark)  // keeps the time since the op began, the last one when it runs again
+#if defined(FLIGHT_RECORDER)
+#include "internal/profiler/flight_recorder.hpp"
+#endif
