@@ -1,6 +1,6 @@
 # tt-metal fork
 
-Use the [Flight Recorder](flight-recorder.md) on stable for hardware workloads. Use Tracy on hardware or [ttsim](https://github.com/Stanley5249/ttsim/releases) for individual zones. The wheel bundles the Tracy tools, viewer and SFPI compiler.
+Use the [Flight Recorder](flight-recorder.md) for hardware workloads. For older wheels, check `hasattr(ttnn._ttnn, "flight_recorder")` first. Use Tracy on hardware or [ttsim](https://github.com/Stanley5249/ttsim/releases) for individual zones. The wheel bundles the Tracy tools, viewer and SFPI compiler.
 
 ## Use a release
 
