@@ -65,6 +65,7 @@ def run_op() -> None:
     import models.common.utility_functions  # noqa: F401, PLC0415 -- the import is the check
     import torch  # noqa: PLC0415 -- after the models check
     import ttnn  # noqa: PLC0415 -- after the models check
+    from ttnn._ttnn import flight_recorder  # noqa: F401, PLC0415 -- check the native binding
 
     device = ttnn.open_device(device_id=0)
     try:
